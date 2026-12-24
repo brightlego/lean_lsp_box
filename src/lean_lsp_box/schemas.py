@@ -9,6 +9,9 @@ from typing import Any
 
 from mcp import types
 
+DEFAULT_BASH_TIMEOUT = 120_000
+MAX_BASH_TIMEOUT = 600_000
+
 
 # ================================== CLAUDE ===================================
 # Shortens the definition of a tool.
@@ -155,6 +158,21 @@ FILE_TOOLS = [
             "multiline": boolean("Let patterns span lines, with . matching newlines (default false)"),
             "head_limit": integer("Limit output to the first N lines or entries. Defaults to 250; 0 means unlimited."),
             "offset": integer("Skip the first N lines or entries before applying head_limit. Defaults to 0."),
+        },
+    ),
+    tool(
+        "Bash",
+        "Run a Bash command in the sandbox and return its output, starting in /project. The working directory persists "
+        "between calls, but shell variables do not. Use it for moving and deleting files, lake, git and scripts; prefer "
+        "Read, Edit, Glob and Grep to cat, sed, find and grep. There is no network access. Background processes are "
+        "stopped when the command ends. Commits made here stay in the sandbox, as exporting leaves out .git.",
+        ["command"],
+        False,
+        {
+            "command": text("The command to execute"),
+            "timeout": integer("Optional timeout in milliseconds (default 120000, max 600000)", 1)
+            | {"maximum": MAX_BASH_TIMEOUT},
+            "description": text("Clear, concise description of what this command does"),
         },
     ),
 ]

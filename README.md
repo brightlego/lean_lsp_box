@@ -8,7 +8,7 @@ index are built into the image.
 
 ```
 Claude Desktop -> wsl.exe -> lean-lsp-box serve -+-> lean-lsp-mcp    lean_* tools
-                             (trusted, on host)  +-> box_server.py   Read, Write, Edit, Glob, Grep
+                             (trusted, on host)  +-> box_server.py   Read, Write, Edit, Glob, Grep, Bash
                                                      (both in the project's container)
 ```
 
@@ -58,8 +58,8 @@ Projects exist only in Podman, as volumes called `lean-lsp-box-project-NAME`. **
 If a project's locked packages all match the image, the image's copies are used. Otherwise the project needs its own copy
 of every package, including several gigabytes for Mathlib.
 
-Tools: `list_projects`, `create_project`, `open_project`, `close_project`; `Read`, `Write`, `Edit`, `Glob` and `Grep`, which
-behave like Claude Code's; and the `lean_*` tools, except the three which depend on online services
+Tools: `list_projects`, `create_project`, `open_project`, `close_project`; `Read`, `Write`, `Edit`, `Glob`, `Grep` and `Bash`,
+which behave like Claude Code's, except that `Bash` cannot run commands in the background; and the `lean_*` tools, except the three which depend on online services
 (`lean_leansearch`, `lean_leanfinder`, `lean_hammer_premise`).
 
 ## Security
@@ -76,7 +76,8 @@ Be aware of what remains:
 - **An exported project is still untrusted code.** Opening it in an editor, or running `lake` on it outside the sandbox,
   executes it. Review it first, including the lakefile and any editor settings.
 - `import` copies everything else in the directory, so files such as `.env` become visible to Claude and to sandboxed code.
-- Sandboxed code can change or delete anything in the open project.
+- Claude (through `Bash`) and sandboxed code can change or delete anything in the open project. Git commits made in the
+  sandbox are only checkpoints within it, since `export` leaves out `.git`.
 - `fetch` runs the project's Lake configuration **with** network access, so it could send out the project's contents.
 - Containers share the kernel of WSL, so the isolation is weaker than that of a virtual machine.
 

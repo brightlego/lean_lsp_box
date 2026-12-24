@@ -25,20 +25,22 @@ from mcp.server.stdio import stdio_server
 from lean_lsp_box import podman, projects
 from lean_lsp_box.podman import PodmanError, Store
 from lean_lsp_box.projects import ProjectError
-from lean_lsp_box.schemas import FILE_TOOLS, PROJECT_TOOLS
+from lean_lsp_box.schemas import DEFAULT_BASH_TIMEOUT, FILE_TOOLS, PROJECT_TOOLS
 
 TOOLS_FILE = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "lean-lsp-box/tools.json"
 OPEN_TIMEOUT = 600
 CLOSE_TIMEOUT = 20
 FILE_TOOL_TIMEOUT = 60
+# CLAUDE:  Bash enforces its own time limit. This is what it gets on top, so that its explanation arrives first.
+BASH_MARGIN = 30
 
 INSTRUCTIONS = """\
 Work on Lean 4 projects in a sandbox. Start with open_project or create_project; one project is open at a time, and \
-appears at /project. Use Read, Write, Edit, Glob and Grep for files and the lean_* tools to check proofs, passing \
+appears at /project. Use Read, Write, Edit, Glob and Grep for files, Bash for anything else such as moving or deleting them, and the lean_* tools to check proofs, passing \
 paths such as /project/Foo.lean. The sandbox has no network access, so new dependencies cannot be downloaded: ask the \
 user to run the `lean-lsp-box` command which the error message suggests. Projects are stored inside the sandbox; the \
-user can copy them in and out with `lean-lsp-box import` and `lean-lsp-box export`. Do not run `lean_build` with clean=true, as \
-it deletes the compiled Mathlib until the project is reopened."""
+user can copy them in and out with `lean-lsp-box import` and `lean-lsp-box export`. Do not run `lake clean`, or `lean_build` with \
+clean=true, as it deletes the compiled Mathlib until the project is reopened."""
 
 NOT_OPEN = "No project is open. Call open_project or create_project first."
 
@@ -277,10 +279,13 @@ class Box:
         client = session and (session.files if for_files else session.lean)
         if client is None:
             return reply(NOT_OPEN, error=True)
+        limit = None
+        if for_files:
+            limit = arguments.get("timeout", DEFAULT_BASH_TIMEOUT) / 1000 + BASH_MARGIN if name == "Bash" else FILE_TOOL_TIMEOUT
         return await client.call_tool(
             name,
             arguments,
-            read_timeout_seconds=FILE_TOOL_TIMEOUT if for_files else None,
+            read_timeout_seconds=limit,
             progress_callback=progress,
         )
 

@@ -112,3 +112,48 @@ def test_relay():
     result = subprocess.run([*relay, "sh", "-c", "head -c 30000000 /dev/zero >&2; echo end"], capture_output=True)
     assert result.returncode == 0 and result.stdout == b"end\n"
     assert len(result.stderr) < 11_000_000 and b"discarded" in result.stderr
+
+
+def test_bash(tmp_path, monkeypatch):
+    project = tmp_path.resolve() / "project"
+    (project / "sub").mkdir(parents=True)
+    monkeypatch.setattr(box_helper, "PROJECT", project)
+
+    async def scenario():
+        files = Files()
+        assert await call(files, "Bash", command="echo out; echo err >&2") == (False, "out\nerr")
+        assert await call(files, "Bash", command="echo 'a \"b\" $x'; exit 3") == (True, "Exit code 3\na \"b\" $x")
+        assert (await call(files, "Bash", command="if"))[0]
+        assert "without output" in (await call(files, "Bash", command="cat"))[1]
+
+        # CLAUDE:  The directory persists, even after exit, but not outside the project or once deleted.
+        assert not (await call(files, "Bash", command="cd sub; X=1; exit 0"))[0]
+        assert await call(files, "Bash", command="echo $PWD$X") == (False, str(project / "sub"))
+        assert "reset" in (await call(files, "Bash", command="cd /"))[1]
+        await call(files, "Bash", command="cd sub")
+        await call(files, "Bash", command="rmdir ../sub")
+        assert await call(files, "Bash", command="pwd") == (False, str(project))
+
+        _, text = await call(files, "Bash", command="echo first; head -c 5000000 /dev/zero | tr '\\0' x; echo last")
+        assert text.startswith("first") and text.endswith("last") and "omitted" in text and len(text) < 31_000
+
+        begun = time.monotonic()
+        failed, text = await call(files, "Bash", command="echo partial; sleep 30", timeout=300)
+        assert failed and "timed out" in text and "partial" in text
+        assert not (await call(files, "Bash", command="sleep 31 & echo started"))[0]
+        # CLAUDE:  This one escapes from the process group, so it survives, but must not delay the reply.
+        assert not (await call(files, "Bash", command="setsid sleep 4 & sleep 0.2"))[0]
+        running = asyncio.create_task(call(files, "Bash", command="sleep 32; touch late"))
+        await asyncio.sleep(0.2)
+        running.cancel()
+        await asyncio.wait([running])
+        assert time.monotonic() - begun < 5
+        await asyncio.sleep(0.1)
+        assert subprocess.run(["pgrep", "-xf", "sleep 3[012]"], capture_output=True).returncode == 1
+
+        # CLAUDE:  Changes made by a command must count as unseen by Write.
+        await call(files, "Write", file_path="a", content="1")
+        await call(files, "Bash", command="echo 2 > a")
+        assert "modified since" in (await call(files, "Write", file_path="a", content="3"))[1]
+
+    asyncio.run(scenario())

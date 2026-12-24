@@ -361,6 +361,30 @@ def test_interrupted_import(store, tmp_path):
     assert run("export", "big", tmp_path / "out", "--store", store)[0] == 0
 
 
+def test_bash(store):
+    async def scenario():
+        async with serving(store) as call:
+            assert (await call("Bash", command="true"))[0]
+            assert not (await call("create_project", name="itest-bash", mathlib=False))[0]
+            assert (await call("Bash", command="true", timeout=600_001))[0]
+            failed, text = await call("Bash", command="mkdir Sub && cd Sub && echo 'def x := 1' > ../ItestBash.lean && pwd")
+            assert not failed and text == "/project/Sub"
+            failed, text = await call("Bash", command="cd .. && rmdir Sub && lake build 2>&1", timeout=60_000.0)
+            assert not failed and "successfully" in text
+            script = "git init -q . && git add -A && git -c user.name=a -c user.email=a@b commit -qm x && git log --oneline"
+            failed, text = await call("Bash", command=script)
+            assert not failed and text.endswith(" x")
+            # CLAUDE:  Bash must be confined exactly as Lean code is.
+            failed, text = await call("Bash", command="grep CapEff /proc/self/status; ls /sys/class/net; curl -sm 5 https://example.com")
+            assert failed and "0000000000000000" in text and "eth0" not in text and "tap0" not in text
+            # CLAUDE:  This exceeds the shortened limit of the file tools, which must not apply here.
+            assert not (await call("Bash", command="sleep 9; echo done"))[0]
+            failed, text = await call("Bash", command="sleep 60", timeout=500)
+            assert failed and "timed out" in text
+
+    asyncio.run(scenario())
+
+
 def test_flooding(store):
     async def scenario():
         async with serving(store) as call:
