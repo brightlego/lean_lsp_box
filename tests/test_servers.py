@@ -1,6 +1,8 @@
 # CLAUDE:  Tests of the two servers' own logic, without containers.
 import asyncio
+import subprocess
 import sys
+import time
 
 import pytest
 from mcp import types
@@ -62,3 +64,51 @@ def test_arguments():
         assert "No project is open" in (await box.call("Read", {"file_path": "a"})).content[0].text
 
     asyncio.run(scenario())
+
+
+def test_cancelled_edits_cannot_overwrite_later_ones(tmp_path, monkeypatch):
+    monkeypatch.setattr(box_helper, "PROJECT", tmp_path.resolve())
+    (tmp_path / "a").write_text("one two three\n")
+    original, delays = box_helper.replace_file, [0.3]
+
+    # ================================ CLAUDE =================================
+    # Replaces a file, slowly the first time.
+    #
+    # path, data: as for the original.
+    # Throws as the original does.
+    # =========================================================================
+    def slow(path, data):
+        if delays:
+            time.sleep(delays.pop())
+        original(path, data)
+
+    monkeypatch.setattr(box_helper, "replace_file", slow)
+
+    async def scenario():
+        files = Files()
+        await call(files, "Read", file_path="a")
+        running = asyncio.create_task(call(files, "Edit", file_path="a", old_string="one", new_string="1"))
+        waiting = asyncio.create_task(call(files, "Edit", file_path="a", old_string="two", new_string="2"))
+        await asyncio.sleep(0.1)
+        running.cancel()
+        waiting.cancel()
+        assert await call(files, "Edit", file_path="a", old_string="three", new_string="3") != (True, "")
+        await asyncio.sleep(0.4)
+        # CLAUDE:  The first had begun, so it completes. The second had not, so it must never happen.
+        assert (tmp_path / "a").read_text() == "1 two 3\n"
+        assert not files.tasks
+
+    asyncio.run(scenario())
+
+
+def test_relay():
+    relay = [sys.executable, "-I", "-S", str(podman.SOURCES / "relay.py"), "100000"]
+    script = "import sys; sys.stdout.write((sys.stdin.read() + '\\n') * 5); sys.exit(3)"
+    result = subprocess.run([*relay, sys.executable, "-c", script], input="x" * 90_000, capture_output=True, text=True)
+    assert result.returncode == 3 and result.stdout == ("x" * 90_000 + "\n") * 5
+    # CLAUDE:  This would never end by itself, nor would the client's memory suffice.
+    result = subprocess.run([*relay, "cat", "/dev/zero"], capture_output=True, timeout=20)
+    assert result.returncode == 1 and len(result.stdout) <= 100_000 and b"oversized" in result.stderr
+    result = subprocess.run([*relay, "sh", "-c", "head -c 30000000 /dev/zero >&2; echo end"], capture_output=True)
+    assert result.returncode == 0 and result.stdout == b"end\n"
+    assert len(result.stderr) < 11_000_000 and b"discarded" in result.stderr

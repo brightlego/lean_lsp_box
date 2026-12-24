@@ -9,11 +9,14 @@ import asyncio
 import getpass
 import json
 import os
+import re
 import secrets
+import signal
 import subprocess
 import sys
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import anyio
 import pytest
@@ -260,8 +263,13 @@ def test_import_and_export(store, tmp_path):
     (source / ".git/config").write_text("token")
     (source / "lean-toolchain").write_text("leanprover/lean4:v4.37.1\n")
     (source / "lakefile.toml").write_text('name = "p"\ndefaultTargets = ["Sub"]\n[[lean_lib]]\nname = "Sub"\n')
-    (source / "Sub/A.lean").write_text("theorem a : 1 + 1 = 2 := rfl\n")
-    (source / "Sub.lean").write_text("import Sub.A\n")
+    (source / "Sub/A.lean").write_text("private theorem a : 1 + 1 = 2 := rfl\n")
+    (source / "Sub.lean").write_text("import Sub.A\nimport Sub.Twin\n")
+    # CLAUDE:  Hard links and read-only directories both used to be mishandled.
+    os.link(source / "Sub/A.lean", source / "Sub/Twin.lean")
+    (source / "sealed").mkdir()
+    (source / "sealed/note").write_text("x")
+    (source / "sealed").chmod(0o555)
     assert run("import", tmp_path, "--store", store)[0] != 0
     assert run("import", source, "--store", store)[0] == 0
     assert run("import", source, "--store", store)[0] != 0
@@ -301,6 +309,75 @@ def test_cancelling_leaves_nothing(store):
                 await call("open_project", name="itest-cancel")
             assert not (await call("close_project"))[0]
             assert containers(store) == []
+
+    asyncio.run(scenario())
+
+
+def test_cancelled_creation_leaves_nothing_unusable(store):
+    async def scenario():
+        async with serving(store) as call:
+            for number, delay in enumerate((0.15, 0.25, 0.35, 0.45, 0.55, 0.7)):
+                name = f"itest-c{number}"
+                with anyio.move_on_after(delay):
+                    await call("create_project", name=name, mathlib=False)
+                # CLAUDE:  Either nothing exists and it can be created, or it is complete and can be opened.
+                failed, text = await call("create_project", name=name, mathlib=False)
+                if failed:
+                    assert "already exists" in text
+                    assert not (await call("open_project", name=name))[0]
+
+    asyncio.run(scenario())
+
+
+def test_interrupted_import(store, tmp_path):
+    source = tmp_path / "big"
+    source.mkdir()
+    (source / "lean-toolchain").write_text("leanprover/lean4:v4.37.1\n")
+    (source / "lakefile.toml").write_text('name = "p"\n')
+    # CLAUDE:  Sparse, so it costs nothing here, yet takes long enough to copy that the import is sure to be interrupted.
+    with (source / "f").open("wb") as file:
+        file.truncate(8 * 1024**3)
+    # CLAUDE:  A process group of its own, so that the signal reaches podman too, as Ctrl-C in a terminal does.
+    process = subprocess.Popen(
+        [*PROGRAM, "import", source, "--store", store], start_new_session=True, stderr=subprocess.PIPE, text=True
+    )
+    for _ in range(100):
+        listing = subprocess.run(["podman", "volume", "ls", "-q"], capture_output=True, text=True, check=True).stdout
+        if store in listing:
+            break
+        time.sleep(0.05)
+    time.sleep(0.7)
+    assert process.poll() is None and containers(store)
+    os.killpg(process.pid, signal.SIGINT)
+    _, errors = process.communicate(timeout=30)
+    assert process.returncode == 130 and "Traceback" not in errors
+    assert containers(store) == []
+    volumes = subprocess.run(["podman", "volume", "ls", "-q"], capture_output=True, text=True, check=True).stdout
+    assert store not in volumes
+    # CLAUDE:  A name which is already taken must fail without harming the project which has it.
+    (source / "f").unlink()
+    assert run("import", source, "--store", store)[0] == 0
+    assert run("import", source, "--store", store)[0] != 0
+    assert run("export", "big", tmp_path / "out", "--store", store)[0] == 0
+
+
+def test_flooding(store):
+    async def scenario():
+        async with serving(store) as call:
+            assert not (await call("create_project", name="itest-flood", mathlib=False))[0]
+            await shell(
+                call,
+                # CLAUDE:  Every descriptor, because the MCP library moves its output away from the usual one.
+                "for p in /proc/[0-9]*; do grep -q box_[s]erver $p/cmdline && for f in $p/fd/*; do "
+                "(setsid sh -c 'head -c 150000000 /dev/zero > '$f >/dev/null 2>&1 &) ; done; done; echo ok",
+            )
+            await asyncio.sleep(3)
+            assert (await call("Read", file_path="/project/lean-toolchain"))[0]
+            pid = subprocess.run(["pgrep", "-f", f"serve --store {store}"], capture_output=True, text=True).stdout.split()[0]
+            peak = re.search(r"VmHWM:\s+(\d+)", Path(f"/proc/{pid}/status").read_text())
+            assert int(peak[1]) < 250_000
+            assert not (await call("open_project", name="itest-flood"))[0]
+            assert not (await call("Read", file_path="/project/lean-toolchain"))[0]
 
     asyncio.run(scenario())
 

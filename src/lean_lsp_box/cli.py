@@ -7,16 +7,18 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import re
 import subprocess
 import sys
 import tempfile
 import urllib.request
+from collections.abc import Coroutine
 from pathlib import Path
+from typing import Any
 
 from mcp.client import Client
-from mcp.client.stdio import StdioServerParameters
 
 from lean_lsp_box import archive, podman, projects
 from lean_lsp_box.archive import ArchiveError
@@ -83,7 +85,7 @@ async def save_tools(image: str) -> None:
         image,
         *podman.LEAN_SERVER_COMMAND,
     ]
-    async with Client(StdioServerParameters(command="podman", args=arguments, env=podman.environment())) as client:
+    async with Client(podman.mcp_server(arguments)) as client:
         tools = (await client.list_tools()).tools
     TOOLS_FILE.parent.mkdir(parents=True, exist_ok=True)
     definitions = [tool.model_dump(mode="json", by_alias=True, exclude_none=True) for tool in tools]
@@ -176,11 +178,63 @@ async def fetch(options: argparse.Namespace) -> None:
 
 
 # ================================== CLAUDE ===================================
+# Lists what an import or export left out, if anything.
+#
+# heading: explains the list.
+# entries: the names, already made safe for display.
+# Never throws.
+# =============================================================================
+def print_skipped(heading: str, entries: list[str]) -> None:
+    if not entries:
+        return
+    print(heading)
+    print("\n".join(f"  {entry}" for entry in entries[:50]))
+    if len(entries) > 50:
+        print(f"  ... and {len(entries) - 50} more")
+
+
+# ================================== CLAUDE ===================================
+# Copies a directory of the host into a volume. This blocks, so it must be run in
+# a thread for the program to stay responsive to Ctrl-C.
+#
+# source: the directory.
+# volume: the volume, which should be empty.
+# image: any image.
+# Throws PodmanError or OSError if copying fails.
+# =============================================================================
+def copy_in(source: Path, volume: str, image: podman.Image) -> archive.Packed:
+    container = podman.container_name("import")
+    command = ["podman", *podman.base_arguments(container, "1g"), *podman.volume_arguments(volume), image.identifier]
+    # CLAUDE:  The option stops tar from trying to restore owners, for which the container lacks the privilege.
+    command += ["tar", "--extract", "--directory=/project", "--no-same-owner"]
+    process = subprocess.Popen(command, env=podman.environment(), stdin=subprocess.PIPE)
+    assert process.stdin is not None
+    packed = None
+    try:
+        packed = archive.pack(source, process.stdin)
+        process.stdin.close()
+    except BrokenPipeError:
+        # CLAUDE:  tar stopped early. It has printed the reason, and its status is checked below.
+        pass
+    except BaseException:
+        process.kill()
+        raise
+    finally:
+        status = process.wait()
+        # CLAUDE:  Discards what is still buffered, as Python would otherwise complain when it cannot be written.
+        with contextlib.suppress(BrokenPipeError):
+            process.stdin.close()
+    if status != 0 or packed is None:
+        raise PodmanError("The project could not be copied; see the output above.")
+    return packed
+
+
+# ================================== CLAUDE ===================================
 # The import command.
 #
 # options: the parsed command line.
 # Throws ProjectError if the directory is no Lean project or the name is taken,
-# and PodmanError or OSError if copying fails.
+# and PodmanError or OSError if copying fails. In all cases nothing is left.
 # =============================================================================
 async def import_project(options: argparse.Namespace) -> None:
     source = options.path.expanduser().resolve()
@@ -188,36 +242,24 @@ async def import_project(options: argparse.Namespace) -> None:
         raise ProjectError(f"{source} is not a Lean project: it has no lean-toolchain file.")
     name = projects.check_name(options.name or source.name)
     image = (await podman.require_images())[0]
-    volume = await options.store.create(name)
-    try:
-        container = podman.container_name(name)
-        command = [*podman.base_arguments(container, "1g"), *podman.volume_arguments(volume), image.identifier]
-        # CLAUDE:  The options stop tar from trying to restore owners, for which the container lacks the privilege.
-        command += ["tar", "--extract", "--directory=/project", "--no-same-owner", "--no-same-permissions"]
-        process = subprocess.Popen(["podman", *command], env=podman.environment(), stdin=subprocess.PIPE)
-        assert process.stdin is not None
-        try:
-            archive.pack(source, process.stdin)
-        except BrokenPipeError:
-            # CLAUDE:  tar stopped early, for which its exit status and visible error message account.
-            pass
-        except BaseException:
-            process.kill()
-            raise
-        finally:
-            try:
-                process.stdin.close()
-            except BrokenPipeError:
-                pass
-            status = process.wait()
-        if status != 0:
-            raise PodmanError("The project could not be copied; see the output above.")
-        requirements = await podman.inspect(volume, image)
-    except BaseException:
-        await podman.remove_container(container)
-        await options.store.discard(name)
-        raise
+
+    # ================================ CLAUDE =================================
+    # Fills the new project.
+    #
+    # volume: its volume.
+    # Returns what was copied, and what the project needs.
+    # Throws ProjectError, PodmanError or OSError if anything is amiss.
+    # =========================================================================
+    async def fill(volume: str) -> tuple[archive.Packed, projects.Requirements]:
+        packed = await asyncio.to_thread(copy_in, source, volume, image)
+        return packed, await podman.inspect(volume, image)
+
+    packed, requirements = await options.store.create_filled(name, fill)
     print(f"Imported {source} as {name!r}. The original is unchanged, and the two are not kept in step.")
+
+    print_skipped("Skipped special files:", packed.skipped)
+    if packed.exceeds_limits:
+        print("Exporting this project will need the options --max-size or --max-files, as it is unusually large.")
 
     best = podman.choose_image(await podman.list_images(), requirements)
     if best is None:
@@ -251,7 +293,7 @@ async def export_project(options: argparse.Namespace) -> None:
     )
     assert process.stdout is not None
     try:
-        skipped = archive.unpack(process.stdout, destination)
+        skipped = archive.unpack(process.stdout, destination, options.max_size * archive.MIB, options.max_files)
         # CLAUDE:  Lets tar finish writing its padding, as it would otherwise fail on the closed pipe.
         process.stdout.read(1024 * 1024)
     except BaseException:
@@ -264,12 +306,34 @@ async def export_project(options: argparse.Namespace) -> None:
     if status != 0:
         raise PodmanError(f"Copying ended with an error, so {destination} may be incomplete.")
     print(f"Exported {options.name!r} to {destination}.")
-    if skipped:
-        print("Skipped links, and names which are special to git or Lake:")
-        print("\n".join(f"  {entry}" for entry in skipped[:50]))
-        if len(skipped) > 50:
-            print(f"  ... and {len(skipped) - 50} more")
+    print_skipped("Skipped links, and names which are special to git or Lake:", skipped)
     print("Review the files before opening them in an editor or running lake, as either executes the project's code.")
+
+
+# ================================== CLAUDE ===================================
+# Parses a number which must be positive.
+#
+# value: the text given by the user.
+# Throws argparse.ArgumentTypeError if it is not.
+# =============================================================================
+def positive(value: str) -> int:
+    if not re.fullmatch(r"[0-9]{1,9}", value) or int(value) == 0:
+        raise argparse.ArgumentTypeError("must be a positive whole number")
+    return int(value)
+
+
+# ================================== CLAUDE ===================================
+# Runs a command, then waits for clean-up which it left behind. After Ctrl-C,
+# asyncio would otherwise end the program with the clean-up half done.
+#
+# command: the command's coroutine.
+# Throws whatever the command throws.
+# =============================================================================
+async def completely(command: Coroutine[Any, Any, None]) -> None:
+    try:
+        await command
+    finally:
+        await podman.settle()
 
 
 # ================================== CLAUDE ===================================
@@ -313,6 +377,12 @@ def main() -> None:
     exporting = commands.add_parser("export", help="copy a project from the sandbox into a new directory")
     exporting.add_argument("name")
     exporting.add_argument("path", type=Path, help="the directory to create")
+    exporting.add_argument(
+        "--max-size", type=positive, default=archive.MAX_BYTES // archive.MIB, metavar="MIB", help="default: %(default)s"
+    )
+    exporting.add_argument(
+        "--max-files", type=positive, default=archive.MAX_ENTRIES, metavar="N", help="default: %(default)s"
+    )
 
     for command in (serving, building, fetching, importing, exporting):
         command.add_argument(
@@ -325,7 +395,7 @@ def main() -> None:
         if options.command == "serve":
             asyncio.run(serve(options.store, options.memory))
         else:
-            asyncio.run(actions[options.command](options))
+            asyncio.run(completely(actions[options.command](options)))
     except (ProjectError, PodmanError, ArchiveError, OSError) as error:
         sys.exit(f"lean-lsp-box: {error}")
     except KeyboardInterrupt:

@@ -38,13 +38,16 @@ def test_round_trip(tmp_path):
         (source / name).parent.mkdir(parents=True, exist_ok=True)
         (source / name).write_text(name)
     (source / "link").symlink_to("/etc/passwd")
+    os.link(source / "Foo.lean", source / "Twin.lean")
     os.mkfifo(source / "fifo")
     stream = io.BytesIO()
-    archive.pack(source, stream)
+    packed = archive.pack(source, stream)
+    assert packed.skipped == ["'fifo'"] and packed.entries == 8 and not packed.exceeds_limits
     stream.seek(0)
     assert archive.unpack(stream, tmp_path / "out") == ["'link'"]
     found = sorted(str(path.relative_to(tmp_path / "out")) for path in (tmp_path / "out").rglob("*") if path.is_file())
-    assert found == ["Foo.lean", "empty/.keep", "src/Bar.lean"]
+    assert (tmp_path / "out/Twin.lean").read_text() == "Foo.lean"
+    assert found == ["Foo.lean", "Twin.lean", "empty/.keep", "src/Bar.lean"]
 
 
 # CLAUDE:  Each of these made the user's git run a program in the previous, shared-directory design.
@@ -95,16 +98,30 @@ def test_malicious_archives_leave_nothing(tmp_path, entries):
     assert list(tmp_path.iterdir()) == []
 
 
-def test_limits(tmp_path, monkeypatch):
-    monkeypatch.setattr(archive, "MAX_BYTES", 50_000)
-    with pytest.raises(ArchiveError, match="larger"):
-        archive.unpack(build(("a", b"x" * 60_000)), tmp_path / "out")
-    monkeypatch.setattr(archive, "MAX_ENTRIES", 2)
-    with pytest.raises(ArchiveError, match="more than"):
-        archive.unpack(build(("a", b""), ("b", b""), ("c", b"")), tmp_path / "out")
+def test_limits(tmp_path):
+    with pytest.raises(ArchiveError, match="--max-size"):
+        archive.unpack(build(("a", b"x" * 60_000)), tmp_path / "out", max_bytes=50_000)
+    with pytest.raises(ArchiveError, match="--max-files"):
+        archive.unpack(build(("a", b""), ("b", b""), ("c", b"")), tmp_path / "out", max_entries=2)
     with pytest.raises(ArchiveError):
         archive.unpack(io.BytesIO(b"not a tar archive" * 100), tmp_path / "out")
     assert list(tmp_path.iterdir()) == []
+    assert archive.Packed(size=archive.MAX_BYTES + 1).exceeds_limits
+    assert archive.Packed(entries=archive.MAX_ENTRIES + 1).exceeds_limits
+
+
+def test_permissions_are_made_usable(tmp_path):
+    source = tmp_path / "source"
+    (source / "sealed").mkdir(parents=True)
+    (source / "sealed/a").write_text("x")
+    (source / "sealed/a").chmod(0o444)
+    (source / "sealed").chmod(0o555)
+    stream = io.BytesIO()
+    archive.pack(source, stream)
+    (source / "sealed").chmod(0o755)
+    stream.seek(0)
+    with tarfile.open(fileobj=stream) as tar:
+        assert {entry.name: entry.mode for entry in tar} == {"sealed": 0o755, "sealed/a": 0o644}
 
 
 def test_existing_destination_is_refused(tmp_path):

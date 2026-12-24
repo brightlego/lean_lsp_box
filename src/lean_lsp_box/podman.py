@@ -12,10 +12,13 @@ import asyncio
 import json
 import os
 import secrets
-from collections.abc import Coroutine
+import sys
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from mcp.client.stdio import StdioServerParameters
 
 from lean_lsp_box.projects import ProjectError, Requirements, check_name, parse_requirements
 
@@ -96,7 +99,11 @@ async def uninterrupted(work: Coroutine[Any, Any, Any]) -> Any:
     task = asyncio.create_task(work)
     _cleanups.add(task)
     task.add_done_callback(_cleanups.discard)
-    return await asyncio.shield(task)
+    # CLAUDE:  Marks any failure as seen, or asyncio would print a traceback for one which happens after the caller has gone.
+    task.add_done_callback(lambda done: done.cancelled() or done.exception())
+    # CLAUDE:  Cancelling wait() leaves the task running, whereas awaiting the task itself would cancel it.
+    await asyncio.wait([task])
+    return task.result()
 
 
 # ================================== CLAUDE ===================================
@@ -223,6 +230,18 @@ def server_arguments(name: str, volume: str, image: Image, requirements: Require
 # =============================================================================
 def container_name(project: str) -> str:
     return f"lean-lsp-box-{project}-{secrets.token_hex(4)}"
+
+
+# ================================== CLAUDE ===================================
+# Describes how to start an MCP server through Podman, with a limit on the size
+# of its messages; see relay.py.
+#
+# arguments: the arguments for Podman.
+# Never throws.
+# =============================================================================
+def mcp_server(arguments: list[str]) -> StdioServerParameters:
+    relay = ["-I", "-S", str(SOURCES / "relay.py"), str(MAX_REPLY_BYTES), "podman"]
+    return StdioServerParameters(command=sys.executable, args=[*relay, *arguments], env=environment())
 
 
 # ================================== CLAUDE ===================================
@@ -389,13 +408,53 @@ class Store:
         return volume
 
     # ================================ CLAUDE =================================
-    # Deletes a project. Only used to undo a creation which failed.
+    # Deletes a project, first removing any container which still uses it. Only
+    # used to undo a creation which failed.
     #
     # project: the project's name.
-    # Throws PodmanError if the volume is in use.
+    # Throws PodmanError if Podman fails.
     # =========================================================================
     async def discard(self, project: str) -> None:
-        await podman(["volume", "rm", self.volume(project)])
+        await podman(["volume", "rm", "--force", "--time=2", self.volume(project)])
+
+    # ================================ CLAUDE =================================
+    # Creates a project and fills it, or else leaves no trace of it.
+    #
+    # All of this happens in a task which cancellation does not reach, because
+    # an interrupted `podman volume create` would leave it unknown whether the
+    # volume now exists, and is ours to delete.
+    #
+    # project: the project's name.
+    # fill: a function which is given the volume and puts files into it.
+    # Returns the result of fill.
+    # Throws ProjectError if the name is invalid or taken, in which case the
+    # existing project is not touched, and otherwise whatever fill throws.
+    # =========================================================================
+    async def create_filled(self, project: str, fill: Callable[[str], Awaitable[Any]]) -> Any:
+        abandoned = asyncio.Event()
+
+        # ============================== CLAUDE ===============================
+        # The part which must run to completion.
+        #
+        # Throws as described above.
+        # =====================================================================
+        async def work() -> Any:
+            # CLAUDE:  Outside the try, since after a failure here there is nothing of ours to delete.
+            volume = await self.create(project)
+            try:
+                result = await fill(volume)
+                if abandoned.is_set():
+                    raise ProjectError("The request was cancelled.")
+            except BaseException:
+                await self.discard(project)
+                raise
+            return result
+
+        try:
+            return await uninterrupted(work())
+        except asyncio.CancelledError:
+            abandoned.set()
+            raise
 
 
 # ================================== CLAUDE ===================================

@@ -19,7 +19,6 @@ from typing import Any
 import jsonschema
 from mcp import types
 from mcp.client import Client
-from mcp.client.stdio import StdioServerParameters
 from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 
@@ -102,9 +101,8 @@ class Session:
     # =========================================================================
     @staticmethod
     def _client(arguments: list[str]) -> Client:
-        parameters = StdioServerParameters(command="podman", args=arguments, env=podman.environment())
         # CLAUDE:  Validation is off because results are forwarded unchanged, for the final client to judge.
-        return Client(parameters, validate_tool_results=False)
+        return Client(podman.mcp_server(arguments), validate_tool_results=False)
 
     # ================================ CLAUDE =================================
     # Owns the connections from beginning to end.
@@ -256,13 +254,11 @@ class Box:
         if not images:
             option = "" if mathlib else " --no-mathlib"
             raise ProjectError(f"No suitable sandbox image exists. Ask the user to run: lean-lsp-box build-image{option}")
-        volume = await self.store.create(name)
-        try:
-            created = await podman.run_helper(volume, images[0], "create", {"name": name, "module": module})
-        except BaseException:
-            # CLAUDE:  Frees the name for another attempt.
-            await podman.uninterrupted(self.store.discard(name))
-            raise
+        # CLAUDE:  A cancelled attempt to create the same project may still be tidying up.
+        await podman.settle()
+        created = await self.store.create_filled(
+            name, lambda volume: podman.run_helper(volume, images[0], "create", {"name": name, "module": module})
+        )
         return f"Created {name}, with these files:\n{created.get('text')}\n\n{await self.open(name)}"
 
     # ================================ CLAUDE =================================

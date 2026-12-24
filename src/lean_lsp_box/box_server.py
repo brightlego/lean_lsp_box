@@ -33,6 +33,28 @@ class Files:
         # replace the record of the new version with that of the old.
         # =====================================================================
         self.lock = asyncio.Lock()
+        # CLAUDE:  asyncio keeps only weak references to tasks, so those which outlive their caller are held here.
+        self.tasks: set[asyncio.Task[dict]] = set()
+
+    # ================================ CLAUDE =================================
+    # Runs an operation which depends on, or changes, the record of versions.
+    #
+    # A thread cannot be interrupted. So that the lock is held until it really
+    # has finished, this runs in a task of its own, which is not cancelled along
+    # with the request once `started` is set. Otherwise an edit which was given
+    # up could still overwrite a later one.
+    #
+    # operation: a function of box_helper.py.
+    # arguments: its arguments.
+    # started: set when it is too late to cancel.
+    # Throws ToolError or OSError for expected failures.
+    # =========================================================================
+    async def exclusively(self, operation: Any, arguments: dict[str, Any], started: asyncio.Event) -> dict:
+        async with self.lock:
+            started.set()
+            result = await asyncio.to_thread(operation, **arguments)
+            self.seen[result["path"]] = result["sha256"]
+        return result
 
     # ================================ CLAUDE =================================
     # Runs a tool.
@@ -47,17 +69,26 @@ class Files:
             return await asyncio.to_thread(box_helper.op_glob, **arguments)
         if name == "Grep":
             return await asyncio.to_thread(box_helper.op_grep, **arguments)
-        async with self.lock:
-            if name == "Read":
-                result = await asyncio.to_thread(box_helper.op_read, **arguments)
-            elif name == "Write":
-                result = await asyncio.to_thread(box_helper.op_write, **arguments, seen=self.seen)
-            elif name == "Edit":
-                result = await asyncio.to_thread(box_helper.op_edit, **arguments, seen=self.seen)
-            else:
-                raise box_helper.ToolError(f"Unknown tool: {name}")
-            self.seen[result["path"]] = result["sha256"]
-        return result
+        if name == "Read":
+            operation = box_helper.op_read
+        elif name in ("Write", "Edit"):
+            operation = box_helper.op_write if name == "Write" else box_helper.op_edit
+            arguments = arguments | {"seen": self.seen}
+        else:
+            raise box_helper.ToolError(f"Unknown tool: {name}")
+
+        started = asyncio.Event()
+        task = asyncio.create_task(self.exclusively(operation, arguments, started))
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+        try:
+            # CLAUDE:  Cancelling wait() leaves the task running, whereas awaiting the task itself would cancel it.
+            await asyncio.wait([task])
+        except asyncio.CancelledError:
+            if not started.is_set():
+                task.cancel()
+            raise
+        return task.result()
 
     # ================================ CLAUDE =================================
     # Answers an MCP request to call a tool.

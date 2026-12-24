@@ -38,7 +38,8 @@ uv run lean-lsp-box import ~/code/my-project             # or with --name NEW_NA
 uv run lean-lsp-box export my-project ~/code/my-project-copy
 ```
 
-Both make a copy, and the copies are not kept in step. `import` leaves out `.git` and `.lake`. `export` needs a new
+Both make a copy, and the copies are not kept in step. `export` refuses projects of more than 512 MiB or 50,000 files
+unless told otherwise with `--max-size` and `--max-files`. `import` leaves out `.git` and `.lake`. `export` needs a new
 directory, and also leaves out links and anything called `HEAD`; see Security. To bring changes back into a git repository,
 export beside it, compare, and copy over what you want.
 
@@ -64,7 +65,7 @@ behave like Claude Code's; and the `lean_*` tools, except the three which depend
 ## Security
 
 Sandboxed code has no network, no capabilities, and limits on memory and processes. It sees the open project, and no files
-of the host. Everything the host receives from it is treated as untrusted.
+of the host. Everything the host receives from it is treated as untrusted, and is limited in size.
 
 `export` is the one way for files to reach the host. It creates plain, non-executable files in a new directory, and skips
 links, `.git`, `.lake` and `HEAD`. The last is because git treats any directory containing `HEAD`, `objects` and `refs` as a
