@@ -35,13 +35,17 @@ Claude can create projects, and open any which exist. One project is open at a t
 
 ```bash
 uv run lean-lsp-box import ~/code/my-project             # or with --name NEW_NAME
-uv run lean-lsp-box export my-project ~/code/my-project-copy
+uv run lean-lsp-box export my-project ~/code/my-project-copy             # the current files
+uv run lean-lsp-box export my-project ~/code/my-project-copy --history   # and all git commits, branches and tags
 ```
 
 Both make a copy, and the copies are not kept in step. `export` refuses projects of more than 512 MiB or 50,000 files
 unless told otherwise with `--max-size` and `--max-files`. `import` leaves out `.git` and `.lake`. `export` needs a new
 directory, and also leaves out links and anything called `HEAD`; see Security. To bring changes back into a git repository,
 export beside it, compare, and copy over what you want.
+
+With `--history`, the copy is a new git repository, in which uncommitted changes remain uncommitted. As `import` leaves out
+`.git`, this is the history made in the sandbox, not that of the directory which was imported.
 
 Some things need the network, or run for long, and are therefore left to you. Claude will tell you when they are needed:
 
@@ -71,13 +75,17 @@ of the host. Everything the host receives from it is treated as untrusted, and i
 links, `.git`, `.lake` and `HEAD`. The last is because git treats any directory containing `HEAD`, `objects` and `refs` as a
 repository, and runs programs named in its configuration.
 
+`export --history` does not copy the sandbox's `.git` either. Git in the sandbox packs the commits into a bundle, from which
+the host's git makes a new repository after checking them. Settings, hooks, stashes and remotes stay behind. A history with
+anything called `HEAD` in it is refused, and links in old commits are checked out as text files.
+
 Be aware of what remains:
 
 - **An exported project is still untrusted code.** Opening it in an editor, or running `lake` on it outside the sandbox,
   executes it. Review it first, including the lakefile and any editor settings.
 - `import` copies everything else in the directory, so files such as `.env` become visible to Claude and to sandboxed code.
-- Claude (through `Bash`) and sandboxed code can change or delete anything in the open project. Git commits made in the
-  sandbox are only checkpoints within it, since `export` leaves out `.git`.
+- Claude (through `Bash`) and sandboxed code can change or delete anything in the open project. There is no undo, other than
+  through git commits made in the sandbox.
 - `fetch` runs the project's Lake configuration **with** network access, so it could send out the project's contents.
 - Containers share the kernel of WSL, so the isolation is weaker than that of a virtual machine.
 

@@ -11,6 +11,7 @@ import os
 import shutil
 import tarfile
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO
@@ -160,12 +161,18 @@ def pack(source: Path, stream: BinaryIO) -> Packed:
 # destination: the directory to create, which must not exist.
 # max_bytes: the greatest permitted size of the archive.
 # max_entries: the greatest permitted number of entries.
+# finish: called with the temporary directory once it is complete. If it throws,
+#     the destination is not created.
 # Returns the names of entries which were skipped, quoted for safe display.
 # Throws ArchiveError if the archive is malformed, malicious or too large, and
 # OSError if the destination cannot be written.
 # =============================================================================
 def unpack(
-    stream: BinaryIO, destination: Path, max_bytes: int = MAX_BYTES, max_entries: int = MAX_ENTRIES
+    stream: BinaryIO,
+    destination: Path,
+    max_bytes: int = MAX_BYTES,
+    max_entries: int = MAX_ENTRIES,
+    finish: Callable[[Path], None] = lambda _: None,
 ) -> list[str]:
     if os.path.lexists(destination):
         raise ArchiveError(f"{destination} already exists. Export to a new directory.")
@@ -202,6 +209,7 @@ def unpack(
                 # CLAUDE:  Mode "x" refuses duplicates, which honest archives do not contain.
                 with target.open("xb") as file:
                     shutil.copyfileobj(contents, file)
+        finish(temporary)
         temporary.chmod(0o755)
         # CLAUDE:  Unlike a move, rename cannot place the result inside a directory created in the meantime.
         os.rename(temporary, destination)

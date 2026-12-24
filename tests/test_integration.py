@@ -385,6 +385,39 @@ def test_bash(store):
     asyncio.run(scenario())
 
 
+def test_history(store, tmp_path):
+    marker = tmp_path / "escaped"
+
+    async def scenario():
+        async with serving(store) as call:
+            assert not (await call("create_project", name="itest-git", mathlib=False))[0]
+            await asyncio.to_thread(run, "export", "itest-git", tmp_path / "none", "--history", "--store", store)
+            assert not (tmp_path / "none").exists()
+            script = (
+                "git init -q -b work . && git config user.name a && git config user.email a@b && git add -A && "
+                "git commit -qm first && echo 'def x := 1' > ItestGit.lean && git commit -qam second && git tag v1 && "
+                f"git config core.fsmonitor 'touch {marker}' && echo 'def x := 2' > ItestGit.lean"
+            )
+            assert not (await call("Bash", command=script))[0]
+            status, _ = await asyncio.to_thread(
+                run, "export", "itest-git", tmp_path / "out", "--history", "--store", store
+            )
+            assert status == 0
+
+    asyncio.run(scenario())
+    # CLAUDE:  Runs the user's git on the result.
+    for arguments, expected in [
+        (["log", "--format=%s"], "second\nfirst\n"),
+        (["status", "--short", "--branch"], "## work\n M ItestGit.lean\n"),
+        (["tag"], "v1\n"),
+    ]:
+        output = subprocess.run(["git", "-C", tmp_path / "out", *arguments], capture_output=True, text=True, check=True)
+        assert output.stdout == expected
+    assert not marker.exists()
+    assert run("export", "itest-git", tmp_path / "small", "--history", "--store", store, "--max-files", 1)[0] != 0
+    assert not (tmp_path / "small").exists()
+
+
 def test_flooding(store):
     async def scenario():
         async with serving(store) as call:

@@ -10,17 +10,18 @@ import asyncio
 import contextlib
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import urllib.request
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from mcp.client import Client
 
-from lean_lsp_box import archive, podman, projects
+from lean_lsp_box import archive, history, podman, projects
 from lean_lsp_box.archive import ArchiveError
 from lean_lsp_box.podman import PodmanError, Store
 from lean_lsp_box.projects import ProjectError
@@ -269,6 +270,43 @@ async def import_project(options: argparse.Namespace) -> None:
 
 
 # ================================== CLAUDE ===================================
+# Runs a command on a project, in a container which cannot change it, and hands
+# its output to a function.
+#
+# volume: the volume holding the project.
+# image: any image.
+# command: the command to run in the container.
+# receive: is given the output as a stream, and should read all of it.
+# Returns whatever receive returns.
+# Throws PodmanError if the command fails, and whatever receive throws.
+# =============================================================================
+async def copy_out(volume: str, image: podman.Image, command: list[str], receive: Callable[[BinaryIO], Any]) -> Any:
+    container = podman.container_name("export")
+    arguments = [*podman.base_arguments(container, "4g"), *podman.volume_arguments(volume, read_only=True)]
+    process = subprocess.Popen(
+        ["podman", *arguments, image.identifier, *command],
+        env=podman.environment(),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+    )
+    assert process.stdout is not None
+    try:
+        result = receive(process.stdout)
+        # CLAUDE:  Lets tar finish writing its padding, as it would otherwise fail on the closed pipe.
+        process.stdout.read(archive.MIB)
+    except BaseException:
+        process.kill()
+        await podman.uninterrupted(podman.remove_container(container))
+        raise
+    finally:
+        process.stdout.close()
+        status = process.wait()
+    if status != 0:
+        raise PodmanError("Copying from the sandbox failed; see the output above.")
+    return result
+
+
+# ================================== CLAUDE ===================================
 # The export command.
 #
 # options: the parsed command line.
@@ -279,34 +317,41 @@ async def export_project(options: argparse.Namespace) -> None:
     volume = await options.store.find(options.name)
     image = (await podman.require_images())[0]
     destination = options.path.expanduser().absolute()
-    container = podman.container_name(options.name)
-    command = [
-        "podman",
-        *podman.base_arguments(container, "1g"),
-        *podman.volume_arguments(volume, read_only=True),
-        image.identifier,
-        # CLAUDE:  These exclusions merely save time. What may reach the host is decided by archive.unpack.
-        *["tar", "--create", "--directory=/project", "--hard-dereference", "--exclude=.lake", "--exclude=.git", "."],
-    ]
-    process = subprocess.Popen(
-        command, env=podman.environment(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE
-    )
-    assert process.stdout is not None
-    try:
-        skipped = archive.unpack(process.stdout, destination, options.max_size * archive.MIB, options.max_files)
-        # CLAUDE:  Lets tar finish writing its padding, as it would otherwise fail on the closed pipe.
-        process.stdout.read(1024 * 1024)
-    except BaseException:
-        process.kill()
-        await podman.remove_container(container)
-        raise
-    finally:
-        process.stdout.close()
-        status = process.wait()
-    if status != 0:
-        raise PodmanError(f"Copying ended with an error, so {destination} may be incomplete.")
+    max_bytes = options.max_size * archive.MIB
+
+    with tempfile.TemporaryDirectory(prefix="lean-lsp-box-") as temporary:
+        bundle = Path(temporary) / "bundle"
+
+        # ============================== CLAUDE ===============================
+        # Saves the output of history.BUNDLE_SCRIPT.
+        #
+        # stream: the output.
+        # Returns the name of the current branch, not yet checked.
+        # Throws ArchiveError if the history is too large.
+        # =====================================================================
+        def receive_history(stream: BinaryIO) -> str:
+            branch = stream.readline(1000).decode("utf-8", "replace").rstrip("\n")
+            with bundle.open("wb") as file:
+                shutil.copyfileobj(archive.LimitedReader(stream, max_bytes), file)
+            return branch
+
+        finish = lambda _: None  # noqa: E731
+        if options.history:
+            # CLAUDE:  This comes first, so that a project without commits fails before its files are copied.
+            branch = await copy_out(volume, image, ["sh", "-c", history.BUNDLE_SCRIPT], receive_history)
+            finish = lambda directory: history.add_history(directory, bundle, branch)  # noqa: E731
+        # CLAUDE:  The exclusions merely save time. What may reach the host is decided by archive.unpack.
+        tar = ["tar", "--create", "--directory=/project", "--hard-dereference", "--exclude=.lake", "--exclude=.git", "."]
+        skipped = await copy_out(
+            volume,
+            image,
+            tar,
+            lambda stream: archive.unpack(stream, destination, max_bytes, options.max_files, finish),
+        )
     print(f"Exported {options.name!r} to {destination}.")
     print_skipped("Skipped links, and names which are special to git or Lake:", skipped)
+    if options.history:
+        print("The git history is included, but not git settings, hooks, stashes or remotes.")
     print("Review the files before opening them in an editor or running lake, as either executes the project's code.")
 
 
@@ -377,6 +422,7 @@ def main() -> None:
     exporting = commands.add_parser("export", help="copy a project from the sandbox into a new directory")
     exporting.add_argument("name")
     exporting.add_argument("path", type=Path, help="the directory to create")
+    exporting.add_argument("--history", action="store_true", help="include the git history, as a new repository")
     exporting.add_argument(
         "--max-size", type=positive, default=archive.MAX_BYTES // archive.MIB, metavar="MIB", help="default: %(default)s"
     )

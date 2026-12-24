@@ -165,7 +165,7 @@ FILE_TOOLS = [
         "Run a Bash command in the sandbox and return its output, starting in /project. The working directory persists "
         "between calls, but shell variables do not. Use it for moving and deleting files, lake, git and scripts; prefer "
         "Read, Edit, Glob and Grep to cat, sed, find and grep. There is no network access. Background processes are "
-        "stopped when the command ends. Commits made here stay in the sandbox, as exporting leaves out .git.",
+        "stopped when the command ends. The user can export the project with its git history, so commits are worthwhile.",
         ["command"],
         False,
         {
