@@ -34,7 +34,8 @@ Requires Podman and uv.
 Claude can create projects, and open any which exist. One project is open at a time. To move projects in and out:
 
 ```bash
-uv run lean-lsp-box import ~/code/my-project             # or with --name NEW_NAME
+uv run lean-lsp-box import ~/code/my-project                             # the current files
+uv run lean-lsp-box import ~/code/my-project --history                   # and all git commits, branches and tags
 uv run lean-lsp-box export my-project ~/code/my-project-copy             # the current files
 uv run lean-lsp-box export my-project ~/code/my-project-copy --history   # and all git commits, branches and tags
 ```
@@ -44,8 +45,19 @@ unless told otherwise with `--max-size` and `--max-files`. `import` leaves out `
 directory, and also leaves out links and anything called `HEAD`; see Security. To bring changes back into a git repository,
 export beside it, compare, and copy over what you want.
 
-With `--history`, the copy is a new git repository, in which uncommitted changes remain uncommitted. As `import` leaves out
-`.git`, this is the history made in the sandbox, not that of the directory which was imported.
+With `--history`, the copy is a new git repository, in which uncommitted changes remain uncommitted. If a project is both
+imported and exported with it, Claude's commits continue your own history, and can be fetched into the original:
+
+```bash
+uv run lean-lsp-box export my-project /tmp/my-project --history
+cd ~/code/my-project
+git fetch /tmp/my-project main
+git diff HEAD...FETCH_HEAD      # review this before merging
+git merge FETCH_HEAD
+```
+
+Projects which Claude creates are git repositories from the start. Commits made in the sandbox are attributed to
+"Claude <noreply@anthropic.com>", and not to you.
 
 Some things need the network, or run for long, and are therefore left to you. Claude will tell you when they are needed:
 
@@ -84,6 +96,7 @@ Be aware of what remains:
 - **An exported project is still untrusted code.** Opening it in an editor, or running `lake` on it outside the sandbox,
   executes it. Review it first, including the lakefile and any editor settings.
 - `import` copies everything else in the directory, so files such as `.env` become visible to Claude and to sandboxed code.
+  With `--history`, so does everything ever committed, including secrets which were deleted since.
 - Claude (through `Bash`) and sandboxed code can change or delete anything in the open project. There is no undo, other than
   through git commits made in the sandbox.
 - `fetch` runs the project's Lake configuration **with** network access, so it could send out the project's contents.

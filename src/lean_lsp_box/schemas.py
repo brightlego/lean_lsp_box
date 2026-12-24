@@ -70,7 +70,8 @@ PROJECT_TOOLS = [
     tool("list_projects", "List the Lean projects which can be opened.", [], True, {}),
     tool(
         "create_project",
-        "Create a new Lean project and open it, closing any open project. With Mathlib, everything is preinstalled.",
+        "Create a new Lean project and open it, closing any open project. With Mathlib, everything is preinstalled. "
+        "The project is a git repository with an initial commit.",
         ["name"],
         False,
         {"name": PROJECT_NAME, "mathlib": boolean("Whether to depend on Mathlib. Defaults to true.")},

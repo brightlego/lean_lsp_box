@@ -195,27 +195,30 @@ def print_skipped(heading: str, entries: list[str]) -> None:
 
 
 # ================================== CLAUDE ===================================
-# Copies a directory of the host into a volume. This blocks, so it must be run in
-# a thread for the program to stay responsive to Ctrl-C.
+# Runs a command on a project, in a container, with input supplied by a function.
+# This blocks, so it must be run in a thread for the program to stay responsive
+# to Ctrl-C.
 #
-# source: the directory.
-# volume: the volume, which should be empty.
+# volume: the volume holding the project.
 # image: any image.
-# Throws PodmanError or OSError if copying fails.
+# command: the command to run in the container.
+# send: is given the stream to which to write the input.
+# Returns whatever send returns.
+# Throws PodmanError if the command fails, and whatever send throws.
 # =============================================================================
-def copy_in(source: Path, volume: str, image: podman.Image) -> archive.Packed:
-    container = podman.container_name("import")
-    command = ["podman", *podman.base_arguments(container, "1g"), *podman.volume_arguments(volume), image.identifier]
-    # CLAUDE:  The option stops tar from trying to restore owners, for which the container lacks the privilege.
-    command += ["tar", "--extract", "--directory=/project", "--no-same-owner"]
-    process = subprocess.Popen(command, env=podman.environment(), stdin=subprocess.PIPE)
+def copy_in(volume: str, image: podman.Image, command: list[str], send: Callable[[BinaryIO], Any]) -> Any:
+    arguments = [*podman.base_arguments(podman.container_name("import"), "4g"), *podman.volume_arguments(volume)]
+    process = subprocess.Popen(
+        ["podman", *arguments, image.identifier, *command], env=podman.environment(), stdin=subprocess.PIPE
+    )
     assert process.stdin is not None
-    packed = None
+    result, complete = None, False
     try:
-        packed = archive.pack(source, process.stdin)
+        result = send(process.stdin)
         process.stdin.close()
+        complete = True
     except BrokenPipeError:
-        # CLAUDE:  tar stopped early. It has printed the reason, and its status is checked below.
+        # CLAUDE:  The command stopped early. It has printed the reason, and its status is checked below.
         pass
     except BaseException:
         process.kill()
@@ -225,9 +228,9 @@ def copy_in(source: Path, volume: str, image: podman.Image) -> archive.Packed:
         # CLAUDE:  Discards what is still buffered, as Python would otherwise complain when it cannot be written.
         with contextlib.suppress(BrokenPipeError):
             process.stdin.close()
-    if status != 0 or packed is None:
+    if status != 0 or not complete:
         raise PodmanError("The project could not be copied; see the output above.")
-    return packed
+    return result
 
 
 # ================================== CLAUDE ===================================
@@ -244,22 +247,48 @@ async def import_project(options: argparse.Namespace) -> None:
     name = projects.check_name(options.name or source.name)
     image = (await podman.require_images())[0]
 
-    # ================================ CLAUDE =================================
-    # Fills the new project.
-    #
-    # volume: its volume.
-    # Returns what was copied, and what the project needs.
-    # Throws ProjectError, PodmanError or OSError if anything is amiss.
-    # =========================================================================
-    async def fill(volume: str) -> tuple[archive.Packed, projects.Requirements]:
-        packed = await asyncio.to_thread(copy_in, source, volume, image)
-        return packed, await podman.inspect(volume, image)
+    with tempfile.TemporaryDirectory(prefix="lean-lsp-box-") as temporary:
+        bundle = Path(temporary) / "bundle"
+        # CLAUDE:  Before creating the project, as this is the step most likely to be refused.
+        branch = await asyncio.to_thread(history.create_bundle, source, bundle) if options.history else ""
 
-    packed, requirements = await options.store.create_filled(name, fill)
+        # ============================== CLAUDE ===============================
+        # Writes the bundle to a stream.
+        #
+        # stream: where to write it.
+        # Throws OSError if the stream is closed early.
+        # =====================================================================
+        def send_history(stream: BinaryIO) -> None:
+            with bundle.open("rb") as file:
+                shutil.copyfileobj(file, stream)
+
+        # ============================== CLAUDE ===============================
+        # Fills the new project.
+        #
+        # volume: its volume.
+        # Returns what was copied, and what the project needs.
+        # Throws ProjectError, PodmanError or OSError if anything is amiss.
+        # =====================================================================
+        async def fill(volume: str) -> tuple[archive.Packed, projects.Requirements]:
+            # CLAUDE:  The option stops tar from trying to restore owners, for which the container lacks the privilege.
+            tar = ["tar", "--extract", "--directory=/project", "--no-same-owner"]
+            packed = await asyncio.to_thread(copy_in, volume, image, tar, lambda stream: archive.pack(source, stream))
+            if options.history:
+                unbundle = ["sh", "-c", history.UNBUNDLE_SCRIPT, "sh", *podman.IDENTITY]
+                unbundle += [branch or history.DETACHED_BRANCH, *history.references(branch)]
+                await asyncio.to_thread(copy_in, volume, image, unbundle, send_history)
+            return packed, await podman.inspect(volume, image)
+
+        packed, requirements = await options.store.create_filled(name, fill)
+        large = packed.exceeds_limits or (options.history and bundle.stat().st_size > archive.MAX_BYTES)
     print(f"Imported {source} as {name!r}. The original is unchanged, and the two are not kept in step.")
 
     print_skipped("Skipped special files:", packed.skipped)
-    if packed.exceeds_limits:
+    if options.history:
+        print("The git history is included, but not git settings, hooks, stashes or remotes.")
+        if await asyncio.to_thread(history.contains_head, source):
+            print("It contains a file or directory called HEAD, so exporting it with --history may be refused.")
+    if large:
         print("Exporting this project will need the options --max-size or --max-files, as it is unusually large.")
 
     best = podman.choose_image(await podman.list_images(), requirements)
@@ -418,6 +447,7 @@ def main() -> None:
     importing = commands.add_parser("import", help="copy a project from a directory into the sandbox")
     importing.add_argument("path", type=Path)
     importing.add_argument("--name", help="the project's new name (default: that of the directory)")
+    importing.add_argument("--history", action="store_true", help="include the git history")
 
     exporting = commands.add_parser("export", help="copy a project from the sandbox into a new directory")
     exporting.add_argument("name")

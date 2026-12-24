@@ -371,7 +371,7 @@ def test_bash(store):
             assert not failed and text == "/project/Sub"
             failed, text = await call("Bash", command="cd .. && rmdir Sub && lake build 2>&1", timeout=60_000.0)
             assert not failed and "successfully" in text
-            script = "git init -q . && git add -A && git -c user.name=a -c user.email=a@b commit -qm x && git log --oneline"
+            script = "git add -A && git commit -qm x && git log --oneline -1"
             failed, text = await call("Bash", command=script)
             assert not failed and text.endswith(" x")
             # CLAUDE:  Bash must be confined exactly as Lean code is.
@@ -391,11 +391,8 @@ def test_history(store, tmp_path):
     async def scenario():
         async with serving(store) as call:
             assert not (await call("create_project", name="itest-git", mathlib=False))[0]
-            await asyncio.to_thread(run, "export", "itest-git", tmp_path / "none", "--history", "--store", store)
-            assert not (tmp_path / "none").exists()
             script = (
-                "git init -q -b work . && git config user.name a && git config user.email a@b && git add -A && "
-                "git commit -qm first && echo 'def x := 1' > ItestGit.lean && git commit -qam second && git tag v1 && "
+                "git switch -qc work && echo 'def x := 1' > ItestGit.lean && git commit -qam second && git tag v1 && "
                 f"git config core.fsmonitor 'touch {marker}' && echo 'def x := 2' > ItestGit.lean"
             )
             assert not (await call("Bash", command=script))[0]
@@ -407,7 +404,7 @@ def test_history(store, tmp_path):
     asyncio.run(scenario())
     # CLAUDE:  Runs the user's git on the result.
     for arguments, expected in [
-        (["log", "--format=%s"], "second\nfirst\n"),
+        (["log", "--format=%s"], "second\nInitial commit\n"),
         (["status", "--short", "--branch"], "## work\n M ItestGit.lean\n"),
         (["tag"], "v1\n"),
     ]:
@@ -416,6 +413,54 @@ def test_history(store, tmp_path):
     assert not marker.exists()
     assert run("export", "itest-git", tmp_path / "small", "--history", "--store", store, "--max-files", 1)[0] != 0
     assert not (tmp_path / "small").exists()
+
+
+def test_history_round_trip(store, tmp_path):
+    source, out = tmp_path / "mine", tmp_path / "out"
+    source.mkdir()
+
+    # CLAUDE:  Runs git on the user's side, with an identity which must not reach the sandbox by itself.
+    def git(*arguments):
+        identity = ["-c", "user.name=User", "-c", "user.email=user@example.com", "-c", "commit.gpgsign=false"]
+        command = ["git", "-C", source, *identity, *arguments]
+        return subprocess.run(command, capture_output=True, text=True, check=True).stdout
+
+    git("init", "-q", "-b", "trunk")
+    (source / "lean-toolchain").write_text("leanprover/lean4:v4.37.1\n")
+    (source / "lakefile.toml").write_text('name = "p"\ndefaultTargets = ["P"]\n[[lean_lib]]\nname = "P"\n')
+    (source / ".gitignore").write_text("/.lake\n")
+    (source / "P.lean").write_text("def p := 1\n")
+    (source / "run.sh").write_text("true\n")
+    (source / "run.sh").chmod(0o755)
+    git("add", "-A")
+    git("commit", "-qm", "mine")
+    git("branch", "side")
+    git("config", "http.extraHeader", "token hunter2")
+    (source / "P.lean").write_text("def p := 2\n")
+    assert run("import", source, "--history", "--store", store)[0] == 0
+    # CLAUDE:  A failed import must not leave the name taken.
+    (tmp_path / "bare").mkdir()
+    (tmp_path / "bare/lean-toolchain").write_text("leanprover/lean4:v4.37.1\n")
+    assert run("import", tmp_path / "bare", "--history", "--store", store)[0] != 0
+
+    async def scenario():
+        async with serving(store) as call:
+            assert (await call("list_projects"))[1] == "mine"
+            assert not (await call("open_project", name="mine"))[0]
+            _, text = await call("Bash", command="git status --short --branch; git branch --list side; cat .git/config")
+            assert text.startswith("## trunk\n M P.lean\n  side") and "hunter2" not in text and "User" not in text
+            assert not (await call("lean_build"))[0]
+            assert not (await call("Bash", command="git add -A && git commit -qm theirs"))[0]
+
+    asyncio.run(scenario())
+    assert run("export", "mine", out, "--history", "--store", store)[0] == 0
+    status = subprocess.run(["git", "-C", out, "status", "--short"], capture_output=True, text=True, check=True)
+    assert status.stdout == ""
+    git("checkout", "-q", "P.lean")
+    git("fetch", "-q", str(out), "trunk")
+    git("merge", "-q", "--ff-only", "FETCH_HEAD")
+    assert git("log", "--format=%an %s") == "Claude theirs\nUser mine\n"
+    assert (source / "P.lean").read_text() == "def p := 2\n"
 
 
 def test_flooding(store):

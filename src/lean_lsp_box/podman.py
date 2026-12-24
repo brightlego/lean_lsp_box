@@ -34,6 +34,8 @@ LABEL_PACKAGES = "lean-lsp-box.packages"
 
 DEFAULT_STORE = "lean-lsp-box"
 DEFAULT_MEMORY = "12g"
+# CLAUDE:  Git refuses to commit without an identity. The user's own is private, and would misattribute the commits.
+IDENTITY = ("Claude", "noreply@anthropic.com")
 ONE_OFF_TIMEOUT = 120
 # CLAUDE:  These send queries to online services, which containers cannot reach.
 ONLINE_TOOLS = ("lean_leansearch", "lean_leanfinder", "lean_hammer_premise")

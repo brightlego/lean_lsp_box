@@ -119,3 +119,35 @@ def test_damage_and_lies_are_refused(source):
     with pytest.raises(ArchiveError) as error:
         history.add_history(other, source.parent / "bundle", "refs/heads/main")
     assert "\x1b" not in str(error.value)
+
+
+def test_scripts_do_not_appear_changed(source):
+    (source / "run.sh").write_text("x")
+    (source / "run.sh").chmod(0o755)
+    git(source, "add", "run.sh")
+    git(source, "commit", "-qm", "script")
+    (source.parent / "bundle").touch()
+    out = export(source)
+    (out / "run.sh").write_text("x")
+    assert "run.sh" not in git(out, "status", "--short")
+
+
+def test_bundling_the_users_repository(source):
+    bundle = source.parent / "mine"
+    assert history.create_bundle(source, bundle) == "refs/heads/main"
+    assert len(git(source, "bundle", "list-heads", str(bundle)).splitlines()) == 4
+    assert not history.contains_head(source)
+    git(source, "checkout", "-q", "--detach")
+    assert history.create_bundle(source, bundle) == ""
+
+    (source / "sub").mkdir()
+    with pytest.raises(ArchiveError, match="top directory"):
+        history.create_bundle(source / "sub", bundle)
+    empty = source.parent / "empty"
+    empty.mkdir()
+    git(empty, "init", "-q")
+    with pytest.raises(ArchiveError, match="no commits"):
+        history.create_bundle(empty, bundle)
+    git(source.parent, "clone", "-q", "--depth=1", f"file://{source}", "shallow")
+    with pytest.raises(ArchiveError, match="unshallow"):
+        history.create_bundle(source.parent / "shallow", bundle)

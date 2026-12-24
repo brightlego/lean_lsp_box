@@ -259,7 +259,7 @@ class Box:
         # CLAUDE:  A cancelled attempt to create the same project may still be tidying up.
         await podman.settle()
         created = await self.store.create_filled(
-            name, lambda volume: podman.run_helper(volume, images[0], "create", {"name": name, "module": module})
+            name, lambda volume: podman.run_helper(volume, images[0], "create", {"name": name, "module": module, "identity": podman.IDENTITY})
         )
         return f"Created {name}, with these files:\n{created.get('text')}\n\n{await self.open(name)}"
 

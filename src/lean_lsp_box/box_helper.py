@@ -547,9 +547,11 @@ def op_grep(
 #
 # name: the package's name.
 # module: the name of its root module.
-# Throws ToolError if the directory is not empty, and OSError on I/O failure.
+# identity: the name and email address to use for commits in this project.
+# Throws ToolError if the directory is not empty or git fails, and OSError on
+# I/O failure.
 # =============================================================================
-def op_create(name: str, module: str) -> dict:
+def op_create(name: str, module: str, identity: list[str]) -> dict:
     if any(PROJECT.iterdir()):
         raise ToolError("The project directory is not empty.")
     manifest = json.loads((TEMPLATE / "lake-manifest.json").read_text())
@@ -570,6 +572,17 @@ def op_create(name: str, module: str) -> dict:
     }
     for file, content in files.items():
         (PROJECT / file).write_text(content)
+    for arguments in (
+        ["init", "-b", "main", "--template="],
+        ["config", "user.name", identity[0]],
+        ["config", "user.email", identity[1]],
+        ["add", "--all"],
+        # CLAUDE:  With a first commit, there is something to compare with, and a history to export, from the start.
+        ["commit", "-m", "Initial commit"],
+    ):
+        result = subprocess.run(["git", *arguments], cwd=PROJECT, capture_output=True, text=True)
+        if result.returncode != 0:
+            raise ToolError(f"git {arguments[0]} failed: {result.stderr.strip()}")
     return {"text": "\n".join(str(PROJECT / file) for file in files)}
 
 

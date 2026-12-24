@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 
 import pytest
 
@@ -196,9 +197,15 @@ def test_create(project, tmp_path, monkeypatch):
     (template / "lean-toolchain").write_text("t\n")
     (template / "lakefile.toml").write_text('name = "template"\n\n[[require]]\nname = "mathlib"\n')
     (template / "lake-manifest.json").write_text('{"name": "template", "packages": []}')
-    box.op_create("my-proof", "MyProof")
+    # CLAUDE:  The developer's own git settings must not influence the test.
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    box.op_create("my-proof", "MyProof", ["C", "c@example.com"])
+    log = ["git", "log", "--format=%an %ae %s %D"]
+    output = subprocess.run(log, cwd=project, capture_output=True, text=True).stdout
+    assert output == "C c@example.com Initial commit HEAD -> main\n"
+    assert subprocess.run(["git", "status", "--short"], cwd=project, capture_output=True).stdout == b""
     assert json.loads((project / "lake-manifest.json").read_text())["name"] == "«my-proof»"
     assert '[[require]]\nname = "mathlib"' in (project / "lakefile.toml").read_text()
     assert (project / "MyProof.lean").read_text() == "import Mathlib\n"
     with pytest.raises(ToolError):
-        box.op_create("my-proof", "MyProof")
+        box.op_create("my-proof", "MyProof", ["C", "c@example.com"])
