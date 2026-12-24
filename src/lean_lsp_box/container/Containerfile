@@ -1,0 +1,101 @@
+# ================================== CLAUDE ===================================
+# Image in which all untrusted Lean code runs. It is self-contained, because
+# project containers have no network access: the toolchain, Mathlib, Loogle and
+# the Loogle index are all prepared here, at build time.
+#
+# Stages:
+#   lean       shared base: system packages, elan, one toolchain, lean-lsp-mcp
+#   plain      final image for projects without Mathlib
+#   mathlib    final image for projects with Mathlib
+#
+# Build it with `lean-lsp-box build-image`, which supplies the arguments and
+# adds the labels by which images are later matched to projects.
+# =============================================================================
+
+ARG UV_VERSION=0.13.6
+FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
+
+FROM docker.io/library/ubuntu:resolute AS lean
+
+# CLAUDE:  tzdata is configured explicitly because the Lean LSP crashes when no timezone is set.
+# CLAUDE:  ripgrep is needed by lean_local_search, lean_verify and our own Grep tool.
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates curl git python3 ripgrep tzdata \
+    && ln -fs /usr/share/zoneinfo/Etc/UTC /etc/localtime \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=uv /uv /usr/local/bin/uv
+
+# CLAUDE:  The checksum is the one published in lean-lsp-mcp's own Dockerfile. Update both together.
+ARG ELAN_VERSION=v4.1.2
+ARG ELAN_SHA256=f81c2e48c1588d4612cd2c8851947898a45ac8d72748a07dff3a5694f1cf589b
+ENV ELAN_HOME=/opt/elan
+RUN curl -fsSL -o /tmp/elan.tar.gz "https://github.com/leanprover/elan/releases/download/${ELAN_VERSION}/elan-x86_64-unknown-linux-gnu.tar.gz" \
+    && echo "${ELAN_SHA256}  /tmp/elan.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/elan.tar.gz -C /tmp \
+    && /tmp/elan-init -y --default-toolchain none --no-modify-path \
+    && rm -f /tmp/elan.tar.gz /tmp/elan-init
+
+ARG LEAN_LSP_MCP_VERSION=0.33.0
+RUN uv venv --python /usr/bin/python3 /opt/venv \
+    && uv pip install --no-cache --python /opt/venv/bin/python "lean-lsp-mcp==${LEAN_LSP_MCP_VERSION}"
+
+# CLAUDE:  C.UTF-8 because Lean sources are full of non-ASCII symbols.
+ENV PATH="/opt/elan/bin:/opt/venv/bin:${PATH}" \
+    LANG=C.UTF-8 \
+    LEAN_LOOGLE_CACHE_DIR=/opt/loogle
+
+ARG LEAN_TOOLCHAIN
+RUN test -n "${LEAN_TOOLCHAIN}" \
+    && elan toolchain install "${LEAN_TOOLCHAIN}" \
+    && elan default "${LEAN_TOOLCHAIN}"
+
+
+FROM lean AS plain-template
+WORKDIR /opt/template
+RUN echo "${LEAN_TOOLCHAIN}" > lean-toolchain \
+    && printf 'name = "template"\n' > lakefile.toml \
+    && lake update
+
+
+FROM lean AS mathlib-template
+ARG MATHLIB_REV
+WORKDIR /opt/template
+# CLAUDE:  The compressed cache is deleted in the same layer, as otherwise it would remain in the image.
+RUN test -n "${MATHLIB_REV}" \
+    && echo "${LEAN_TOOLCHAIN}" > lean-toolchain \
+    && printf 'name = "template"\n\n[[require]]\nname = "mathlib"\ngit = "https://github.com/leanprover-community/mathlib4"\nrev = "%s"\n' "${MATHLIB_REV}" > lakefile.toml \
+    && MATHLIB_NO_CACHE_ON_UPDATE=1 lake update \
+    && test "$(cat lean-toolchain)" = "${LEAN_TOOLCHAIN}" \
+    && lake exe cache get \
+    && lake build --no-build Mathlib \
+    && rm -rf /root/.cache/mathlib
+
+# CLAUDE:  lean-lsp-mcp's own installer is used so that the checkout lands exactly where the server looks for it.
+RUN python -c "from pathlib import Path; from lean_lsp_mcp.loogle import LoogleManager; import logging, sys; logging.basicConfig(level='INFO'); sys.exit(not LoogleManager(project_path=Path('/opt/template')).ensure_installed())"
+
+# ================================== CLAUDE ===================================
+# lean-lsp-mcp names the index after a hash of the project's path. Projects are
+# always mounted at /project, so an index with that name serves all of them.
+# This is a separate layer because it is the step most likely to run out of
+# memory, and a retry should not repeat the Mathlib download.
+# =============================================================================
+RUN python -c "from pathlib import Path; from lean_lsp_mcp.loogle import LoogleManager as L; print(L(project_path=Path('/project')).index_path, L(project_path=Path('/opt/template')).binary_path)" > /tmp/paths \
+    && read -r index binary < /tmp/paths \
+    && mkdir -p "$(dirname "$index")" \
+    && lake env "$binary" --index-mode write --index-file "$index" Nat.add_comm > /dev/null \
+    && test -s "$index" \
+    && rm /tmp/paths
+
+
+FROM plain-template AS plain
+WORKDIR /project
+ENTRYPOINT []
+CMD ["lean-lsp-mcp"]
+
+
+FROM mathlib-template AS mathlib
+WORKDIR /project
+ENTRYPOINT []
+CMD ["lean-lsp-mcp"]
