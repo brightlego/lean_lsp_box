@@ -436,6 +436,15 @@ def test_history_round_trip(store, tmp_path):
     git("commit", "-qm", "mine")
     git("branch", "side")
     git("config", "http.extraHeader", "token hunter2")
+    # CLAUDE:  As on a Windows drive: all files executable and with CRLF, but git told to disregard it.
+    git("config", "core.fileMode", "false")
+    git("config", "core.autocrlf", "true")
+    (source / ".gitignore").write_bytes(b"/.lake\r\n")
+    (source / "lakefile.toml").chmod(0o777)
+    git("tag", "trunk")
+    (source / ".git/info").mkdir(exist_ok=True)
+    (source / ".git/info/exclude").write_text(".env\n")
+    (source / ".env").write_text("x")
     (source / "P.lean").write_text("def p := 2\n")
     assert run("import", source, "--history", "--store", store)[0] == 0
     # CLAUDE:  A failed import must not leave the name taken.
@@ -447,20 +456,22 @@ def test_history_round_trip(store, tmp_path):
         async with serving(store) as call:
             assert (await call("list_projects"))[1] == "mine"
             assert not (await call("open_project", name="mine"))[0]
-            _, text = await call("Bash", command="git status --short --branch; git branch --list side; cat .git/config")
-            assert text.startswith("## trunk\n M P.lean\n  side") and "hunter2" not in text and "User" not in text
+            _, text = await call("Bash", command="git status --short --branch; git branch --list side; git tag; cat .git/config")
+            assert text.startswith("## trunk\n M P.lean\n  side\ntrunk\n") and "hunter2" not in text and "User" not in text
             assert not (await call("lean_build"))[0]
             assert not (await call("Bash", command="git add -A && git commit -qm theirs"))[0]
 
     asyncio.run(scenario())
     assert run("export", "mine", out, "--history", "--store", store)[0] == 0
     status = subprocess.run(["git", "-C", out, "status", "--short"], capture_output=True, text=True, check=True)
-    assert status.stdout == ""
+    # CLAUDE:  Private ignore rules are not exported, so the file shows here, but it was not committed.
+    assert status.stdout == "?? .env\n"
     git("checkout", "-q", "P.lean")
-    git("fetch", "-q", str(out), "trunk")
+    git("fetch", "-q", str(out), "refs/heads/trunk")
     git("merge", "-q", "--ff-only", "FETCH_HEAD")
-    assert git("log", "--format=%an %s") == "Claude theirs\nUser mine\n"
+    assert git("log", "--format=%an %s", "HEAD") == "Claude theirs\nUser mine\n"
     assert (source / "P.lean").read_text() == "def p := 2\n"
+    assert ".env" not in git("ls-files")
 
 
 def test_flooding(store):

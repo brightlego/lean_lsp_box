@@ -9,6 +9,7 @@ import argparse
 import asyncio
 import contextlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -248,19 +249,8 @@ async def import_project(options: argparse.Namespace) -> None:
     image = (await podman.require_images())[0]
 
     with tempfile.TemporaryDirectory(prefix="lean-lsp-box-") as temporary:
-        bundle = Path(temporary) / "bundle"
         # CLAUDE:  Before creating the project, as this is the step most likely to be refused.
-        branch = await asyncio.to_thread(history.create_bundle, source, bundle) if options.history else ""
-
-        # ============================== CLAUDE ===============================
-        # Writes the bundle to a stream.
-        #
-        # stream: where to write it.
-        # Throws OSError if the stream is closed early.
-        # =====================================================================
-        def send_history(stream: BinaryIO) -> None:
-            with bundle.open("rb") as file:
-                shutil.copyfileobj(file, stream)
+        bundle = await asyncio.to_thread(history.create_bundle, source, Path(temporary)) if options.history else None
 
         # ============================== CLAUDE ===============================
         # Fills the new project.
@@ -273,21 +263,27 @@ async def import_project(options: argparse.Namespace) -> None:
             # CLAUDE:  The option stops tar from trying to restore owners, for which the container lacks the privilege.
             tar = ["tar", "--extract", "--directory=/project", "--no-same-owner"]
             packed = await asyncio.to_thread(copy_in, volume, image, tar, lambda stream: archive.pack(source, stream))
-            if options.history:
-                unbundle = ["sh", "-c", history.UNBUNDLE_SCRIPT, "sh", *podman.IDENTITY]
-                unbundle += [branch or history.DETACHED_BRANCH, *history.references(branch)]
-                await asyncio.to_thread(copy_in, volume, image, unbundle, send_history)
+            if bundle is not None:
+                unbundle = ["sh", "-c", history.UNBUNDLE_SCRIPT, "sh", *podman.IDENTITY, *bundle.arguments()]
+                await asyncio.to_thread(copy_in, volume, image, unbundle, bundle.send)
+                status = [*podman.base_arguments(podman.container_name("import"), "4g"), *podman.volume_arguments(volume)]
+                status += [image.identifier, "git", *history.STATUS]
+                # CLAUDE:  A safeguard against any other peculiarity of a repository which would invent changes.
+                invented = history.changes(await podman.podman(status)) - bundle.changed
+                if invented:
+                    raise ArchiveError(
+                        "Git sees changes in the imported files which it does not see in the original, for example in "
+                        f"{ascii(os.fsdecode(min(invented)))}. {history.PLAIN_IMPORT}"
+                    )
             return packed, await podman.inspect(volume, image)
 
         packed, requirements = await options.store.create_filled(name, fill)
-        large = packed.exceeds_limits or (options.history and bundle.stat().st_size > archive.MAX_BYTES)
+        large = packed.exceeds_limits or (bundle is not None and bundle.file.stat().st_size > archive.MAX_BYTES)
     print(f"Imported {source} as {name!r}. The original is unchanged, and the two are not kept in step.")
 
     print_skipped("Skipped special files:", packed.skipped)
     if options.history:
         print("The git history is included, but not git settings, hooks, stashes or remotes.")
-        if await asyncio.to_thread(history.contains_head, source):
-            print("It contains a file or directory called HEAD, so exporting it with --history may be refused.")
     if large:
         print("Exporting this project will need the options --max-size or --max-files, as it is unusually large.")
 
@@ -355,20 +351,21 @@ async def export_project(options: argparse.Namespace) -> None:
         # Saves the output of history.BUNDLE_SCRIPT.
         #
         # stream: the output.
-        # Returns the name of the current branch, not yet checked.
+        # Returns the name of the current branch and the settings for line
+        # endings, none of them checked yet.
         # Throws ArchiveError if the history is too large.
         # =====================================================================
-        def receive_history(stream: BinaryIO) -> str:
-            branch = stream.readline(1000).decode("utf-8", "replace").rstrip("\n")
+        def receive_history(stream: BinaryIO) -> tuple[str, dict[str, str]]:
+            branch, *values = [os.fsdecode(stream.readline(1000)).rstrip("\n") for _ in range(3)]
             with bundle.open("wb") as file:
                 shutil.copyfileobj(archive.LimitedReader(stream, max_bytes), file)
-            return branch
+            return branch, dict(zip(history.CONVERSIONS, values))
 
         finish = lambda _: None  # noqa: E731
         if options.history:
             # CLAUDE:  This comes first, so that a project without commits fails before its files are copied.
-            branch = await copy_out(volume, image, ["sh", "-c", history.BUNDLE_SCRIPT], receive_history)
-            finish = lambda directory: history.add_history(directory, bundle, branch)  # noqa: E731
+            branch, conversions = await copy_out(volume, image, ["sh", "-c", history.BUNDLE_SCRIPT], receive_history)
+            finish = lambda directory: history.add_history(directory, bundle, branch, conversions)  # noqa: E731
         # CLAUDE:  The exclusions merely save time. What may reach the host is decided by archive.unpack.
         tar = ["tar", "--create", "--directory=/project", "--hard-dereference", "--exclude=.lake", "--exclude=.git", "."]
         skipped = await copy_out(

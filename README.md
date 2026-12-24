@@ -56,6 +56,10 @@ git diff HEAD...FETCH_HEAD      # review this before merging
 git merge FETCH_HEAD
 ```
 
+`import --history` refuses repositories which would not survive the round trip, such as those with submodules, Git LFS,
+sparse checkouts or files called `HEAD`; plain `import` still works for them. Your rules for line endings, file permissions
+and ignored files, including the global ones, are carried over.
+
 Projects which Claude creates are git repositories from the start. Commits made in the sandbox are attributed to
 "Claude <noreply@anthropic.com>", and not to you.
 

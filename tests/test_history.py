@@ -1,4 +1,6 @@
 import subprocess
+import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -132,22 +134,125 @@ def test_scripts_do_not_appear_changed(source):
     assert "run.sh" not in git(out, "status", "--short")
 
 
-def test_bundling_the_users_repository(source):
-    bundle = source.parent / "mine"
-    assert history.create_bundle(source, bundle) == "refs/heads/main"
-    assert len(git(source, "bundle", "list-heads", str(bundle)).splitlines()) == 4
-    assert not history.contains_head(source)
-    git(source, "checkout", "-q", "--detach")
-    assert history.create_bundle(source, bundle) == ""
+# ================================== CLAUDE ===================================
+# Keeps the developer's own git settings out of the tests.
+#
+# Returns the file to use for global settings.
+# Never throws.
+# =============================================================================
+@pytest.fixture(autouse=True)
+def settings(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "gitconfig").touch()
 
-    (source / "sub").mkdir()
-    with pytest.raises(ArchiveError, match="top directory"):
-        history.create_bundle(source / "sub", bundle)
-    empty = source.parent / "empty"
-    empty.mkdir()
-    git(empty, "init", "-q")
-    with pytest.raises(ArchiveError, match="no commits"):
-        history.create_bundle(empty, bundle)
+
+# ================================== CLAUDE ===================================
+# Packs a repository in a temporary directory of its own.
+#
+# source: the repository.
+# Throws ArchiveError if it is refused.
+# =============================================================================
+def pack(source):
+    return history.create_bundle(source, Path(tempfile.mkdtemp(dir=source.parent)))
+
+
+def test_every_reference_is_packed(source):
+    git(source, "branch", "v1")
+    git(source, "tag", "main")
+    bundle = pack(source)
+    assert bundle.branch == "refs/heads/main" and bundle.changed == set()
+    heads = git(source, "bundle", "list-heads", str(bundle.file))
+    assert all(f" refs/{name}\n" in heads + "\n" for name in ("heads/main", "tags/main", "heads/v1", "tags/v1", "heads/other"))
+
+
+def test_detached_name_avoids_existing_ones(source):
+    git(source, "branch", "detached-head")
+    git(source, "branch", "detached-head-2/x")
+    git(source, "checkout", "-q", "--detach")
+    bundle = pack(source)
+    assert bundle.branch == "refs/heads/detached-head-3" and "HEAD:refs/heads/detached-head-3" in bundle.fetch
+
+
+def test_detached_head_without_branches(source):
+    git(source, "checkout", "-q", "--detach")
+    git(source, "tag", "-d", "v1")
+    git(source, "branch", "-D", "main", "other")
+    assert pack(source).branch == history.DETACHED_BRANCH
+
+
+def test_rules_are_carried_over(source, tmp_path):
+    (tmp_path / "gitconfig").write_text("[core]\n autocrlf = input\n excludesFile = ~/mine\n")
+    (tmp_path / "mine").write_text(".env\n")
+    (source / ".git/info").mkdir(exist_ok=True)
+    (source / ".git/info/exclude").write_text("notes\n")
+    (source / ".git/info/attributes").write_text("*.x -text\n")
+    git(source, "config", "core.fileMode", "false")
+    for name in (".env", "notes", "new"):
+        (source / name).write_text("x")
+    bundle = pack(source)
+    assert bundle.exclude.split() == [b".env", b"notes"] and b"*.x -text" in bundle.attributes
+    assert bundle.settings == ["false", "", "input", ""] and bundle.changed == {b"new"}
+
+
+# CLAUDE:  Each function spoils a repository in a way which must be noticed before anything is imported.
+def enclose(source):
+    (source / "sub/.git").mkdir(parents=True)
+    return source / "sub"
+
+
+def orphan(source):
+    git(source, "checkout", "-q", "--orphan", "new")
+
+
+def shallow(source):
     git(source.parent, "clone", "-q", "--depth=1", f"file://{source}", "shallow")
-    with pytest.raises(ArchiveError, match="unshallow"):
-        history.create_bundle(source.parent / "shallow", bundle)
+    return source.parent / "shallow"
+
+
+def sparse(source):
+    (source / "d").mkdir()
+    (source / "d/x").write_text("x")
+    git(source, "add", "d")
+    git(source, "commit", "-qm", "d")
+    git(source, "sparse-checkout", "set", "e")
+
+
+def submodule(source):
+    git(source, "update-index", "--add", "--cacheinfo", f"160000,{git(source, 'rev-parse', 'HEAD')},sub")
+    git(source, "commit", "-qm", "sub")
+
+
+def filtered(source):
+    (source / ".gitattributes").write_text("a filter=lfs\n")
+
+
+def sha256(source):
+    path = source.parent / "sha256"
+    path.mkdir()
+    git(path, "init", "-q", "--object-format=sha256")
+    git(path, "commit", "-q", "--allow-empty", "-m", "x")
+    return path
+
+
+def malformed(source):
+    text = git(source, "cat-file", "commit", "HEAD").replace("author a <", "author a<") + "\n"
+    commit = git(source, "hash-object", "-t", "commit", "-w", "--literally", "--stdin", stdin=text)
+    git(source, "update-ref", "refs/heads/other", commit)
+
+
+def latin1(source):
+    subprocess.run(["git", "-C", str(source), "checkout", "-qb", b"caf\xe9"], check=True)
+
+
+@pytest.mark.parametrize(
+    "spoil,message",
+    [
+        (enclose, "top directory"), (orphan, "no commits"), (shallow, "unshallow"), (sparse, "sparse"),
+        (submodule, "submodules"), (filtered, "LFS"), (sha256, "SHA-256"), (malformed, "never exported"), (latin1, "UTF-8"),
+    ],
+)  # fmt: skip
+def test_unsuitable_repositories(source, spoil, message):
+    with pytest.raises(ArchiveError, match=message):
+        pack(spoil(source) or source)

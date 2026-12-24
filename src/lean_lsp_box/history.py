@@ -9,47 +9,83 @@
 # =============================================================================
 from __future__ import annotations
 
+import io
 import os
 import subprocess
+import tarfile
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
-from lean_lsp_box.archive import ArchiveError
+from lean_lsp_box.archive import NOT_IMPORTED, ArchiveError
 
-# CLAUDE:  Exports from the container. The first line of output is the current branch, or empty if there is none.
+# ================================== CLAUDE ===================================
+# Exports from the container. The output is the current branch (empty if there is
+# none), core.autocrlf and core.eol, each on a line, and then the bundle.
+#
+# References are given by their full names, since git silently leaves out a
+# branch and a tag which share a short name. The comparison guards against any
+# other reason for which it might omit one.
+# =============================================================================
 BUNDLE_SCRIPT = """
-cd /project && [ -d .git ] && git rev-parse -q --verify HEAD > /dev/null || { echo 'There are no commits.' >&2; exit 1; }
-git symbolic-ref -q HEAD || echo
-exec git bundle create -q - HEAD --branches --tags
-"""
-# CLAUDE:  Imports into the container, from standard input. The arguments are the current branch, and what to fetch.
-UNBUNDLE_SCRIPT = """
 set -e
 cd /project
-cat > /tmp/bundle
+[ -d .git ] && git rev-parse -q --verify HEAD > /dev/null || { echo 'There are no commits.' >&2; exit 1; }
+{ echo HEAD; git for-each-ref --format='%(refname)' refs/heads refs/tags; } > /tmp/wanted
+git bundle create -q /tmp/bundle --stdin < /tmp/wanted
+git bundle list-heads /tmp/bundle | cut -d ' ' -f 2- | sort > /tmp/packed
+sort /tmp/wanted | cmp - /tmp/packed >&2 || { echo 'Some branches or tags could not be packed.' >&2; exit 1; }
+git symbolic-ref -q HEAD || echo
+git config --get core.autocrlf || echo
+git config --get core.eol || echo
+exec cat /tmp/bundle
+"""
+# ================================== CLAUDE ===================================
+# Imports into the container, from the archive written by Bundle.send. The
+# arguments are the identity for commits, the current branch, the values of
+# SETTINGS, and what to fetch.
+# =============================================================================
+UNBUNDLE_SCRIPT = """
+set -e
+mkdir /tmp/in
+tar --extract --directory=/tmp/in --no-same-owner
+cd /project
 git init -q -b main --template=
 git config user.name "$1"
 git config user.email "$2"
 branch=$3
 shift 3
-git fetch -q --no-tags --no-recurse-submodules --update-head-ok --no-write-fetch-head /tmp/bundle "$@"
+for name in core.fileMode core.symlinks core.autocrlf core.eol; do
+    [ -z "$1" ] || git config "$name" "$1"
+    shift
+done
+mkdir -p .git/info
+cp /tmp/in/exclude /tmp/in/attributes .git/info/
+git fetch -q --no-tags --no-recurse-submodules --update-head-ok --no-write-fetch-head /tmp/in/bundle "$@"
 git symbolic-ref HEAD "$branch"
 git read-tree HEAD
 """
+STATUS = ["status", "--porcelain", "-z", "--untracked-files=all", "--no-renames"]
+# CLAUDE:  Without these, files could seem modified merely because they were copied. No other setting is carried over.
+SETTINGS = ("core.fileMode", "core.symlinks", "core.autocrlf", "core.eol")
+CONVERSIONS = {"core.autocrlf": {"true", "false", "input"}, "core.eol": {"lf", "crlf", "native"}}
+PLAIN_IMPORT = "Import it without --history instead."
 DETACHED_BRANCH = "refs/heads/detached-head"
-CONTENTS = ("HEAD", "--branches", "--tags")
 # CLAUDE:  Far beyond any real directory. Git needs to hold only one in memory at a time, and so do we.
 MAX_TREE_BYTES = 64 * 1024 * 1024
 
 
 # ================================== CLAUDE ===================================
 # The environment for the host's git. Variables such as GIT_DIR, which are set
-# when called from a hook, would direct it to some other repository.
+# when called from a hook, would direct it to some other repository. Those which
+# say where the user's settings are must be kept.
 #
 # Never throws.
 # =============================================================================
 def environment() -> dict[str, str]:
-    return {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    kept = {"GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"}
+    return {name: value for name, value in os.environ.items() if name in kept or not name.startswith("GIT_")}
 
 
 # ================================== CLAUDE ===================================
@@ -77,15 +113,43 @@ def git(repository: Path, *arguments: str, stdin: bytes = b"") -> bytes:
 
 
 # ================================== CLAUDE ===================================
-# What to fetch from a bundle.
+# Reads one of the user's git settings.
+#
+# repository: the repository to which it applies.
+# name: the setting's name.
+# kind: how git should interpret it, for example "path" to expand "~".
+# Returns "" if it is not set.
+# Throws ArchiveError if the value is invalid.
+# =============================================================================
+def setting(repository: Path, name: str, kind: str = "") -> str:
+    # CLAUDE:  With a default, git succeeds if there is no such setting, so any failure is a real one.
+    options = [f"--type={kind}"] if kind else ["--default="]
+    try:
+        return os.fsdecode(git(repository, "config", *options, "--get", name)).strip()
+    except ArchiveError:
+        if kind:
+            return ""
+        raise
+
+
+# ================================== CLAUDE ===================================
+# Chooses the branch which will be current at the destination, and what to fetch.
 #
 # branch: the full name of the current branch, or "" if there is none, in which
 #     case the current commit is given a branch of its own.
+# existing: the full names of all branches and tags.
 # Never throws.
 # =============================================================================
-def references(branch: str) -> list[str]:
+def references(branch: str, existing: list[str]) -> tuple[str, list[str]]:
     result = ["refs/heads/*:refs/heads/*", "refs/tags/*:refs/tags/*"]
-    return result if branch else [*result, f"HEAD:{DETACHED_BRANCH}"]
+    if branch:
+        return branch, result
+    branch, number = DETACHED_BRANCH, 1
+    # CLAUDE:  Git stores names as paths, so "a" cannot exist beside "a/b" either.
+    while any(name == branch or name.startswith(f"{branch}/") for name in existing):
+        number += 1
+        branch = f"{DETACHED_BRANCH}-{number}"
+    return branch, [*result, f"HEAD:{branch}"]
 
 
 # ================================== CLAUDE ===================================
@@ -135,26 +199,163 @@ def contains_head(repository: Path) -> bool:
 
 
 # ================================== CLAUDE ===================================
-# Packs the history of a repository on the host.
+# The history of a repository on the host, ready to be imported.
+#
+# file: the bundle.
+# branch: the full name of the branch to make current.
+# fetch: what to fetch from the bundle.
+# settings: the values of SETTINGS, "" meaning unset.
+# exclude: the user's private rules on what to ignore. Without them, Claude might
+#     commit files which the user never meant to be committed.
+# attributes: the user's private rules on line endings.
+# changed: the files which git considers changed or untracked; see changes.
+# =============================================================================
+@dataclass(frozen=True)
+class Bundle:
+    file: Path
+    branch: str
+    fetch: list[str]
+    settings: list[str]
+    exclude: bytes
+    attributes: bytes
+    changed: set[bytes]
+
+    # ================================ CLAUDE =================================
+    # The arguments for UNBUNDLE_SCRIPT, apart from the identity.
+    #
+    # Never throws.
+    # =========================================================================
+    def arguments(self) -> list[str]:
+        return [self.branch, *self.settings, *self.fetch]
+
+    # ================================ CLAUDE =================================
+    # Writes the input for UNBUNDLE_SCRIPT.
+    #
+    # stream: where to write it.
+    # Throws OSError if the stream is closed early.
+    # =========================================================================
+    def send(self, stream: BinaryIO) -> None:
+        with tarfile.open(fileobj=stream, mode="w|") as archive:
+            for name, content in (("exclude", self.exclude), ("attributes", self.attributes)):
+                entry = tarfile.TarInfo(name)
+                entry.size = len(content)
+                archive.addfile(entry, io.BytesIO(content))
+            entry = tarfile.TarInfo("bundle")
+            entry.size = self.file.stat().st_size
+            with self.file.open("rb") as file:
+                archive.addfile(entry, file)
+
+
+# ================================== CLAUDE ===================================
+# Extracts the names of changed files from the output of `git status`.
+#
+# status: the output of git with the arguments STATUS.
+# Returns the names, except for those which are never imported.
+# Never throws.
+# =============================================================================
+def changes(status: bytes) -> set[bytes]:
+    skipped = {os.fsencode(name) for name in NOT_IMPORTED}
+    # CLAUDE:  Whether a change is staged does not matter, as the imported repository begins with nothing staged.
+    names = {line[3:] for line in status.split(b"\0") if line}
+    return {name for name in names if not skipped & set(name.split(b"/"))}
+
+
+# ================================== CLAUDE ===================================
+# Collects the user's private rules of one kind.
+#
+# source: the repository.
+# name: "exclude" or "attributes", the name of the file in .git/info.
+# key: the setting which names the user's global file.
+# default: the global file's name in git's configuration directory, if unset.
+# Throws ArchiveError if git fails, and OSError if a file cannot be read.
+# =============================================================================
+def private_rules(source: Path, name: str, key: str, default: str) -> bytes:
+    configuration = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    shared = source / (setting(source, key, "path") or configuration / "git" / default)
+    own = source / os.fsdecode(git(source, "rev-parse", "--git-path", f"info/{name}")).rstrip("\n")
+    # CLAUDE:  In this order, since later rules override earlier ones, and git gives precedence to the repository's own.
+    return b"".join(path.read_bytes() + b"\n" for path in (shared, own) if path.is_file())
+
+
+# ================================== CLAUDE ===================================
+# Refuses repositories whose files and history would not correspond once each has
+# been copied. Claude would then seem to have made changes, such as deleting
+# files, which it might commit and the user might merge.
 #
 # source: the project's directory.
-# bundle: the file to create.
-# Returns the full name of the current branch, or "" if there is none.
-# Throws ArchiveError if the directory is not the top of a repository with a
-# complete history, or if git fails.
+# Throws ArchiveError if the repository is unsuitable, or if git fails.
 # =============================================================================
-def create_bundle(source: Path, bundle: Path) -> str:
-    # CLAUDE:  In a subdirectory of a repository, the files and the history would not correspond.
-    if not os.path.lexists(source / ".git"):
-        raise ArchiveError(f"{source} is not the top directory of a git repository. Import it without --history.")
+def check_repository(source: Path) -> None:
+    top = None
+    if os.path.lexists(source / ".git"):
+        try:
+            top = os.fsdecode(git(source, "rev-parse", "--show-toplevel")).rstrip("\n")
+        except ArchiveError:
+            pass
+    # CLAUDE:  Given an invalid .git, git would silently use a repository which encloses the directory.
+    if not top or not os.path.samefile(top, source):
+        raise ArchiveError(f"{source} is not the top directory of a working git repository. {PLAIN_IMPORT}")
+    if git(source, "rev-parse", "--show-object-format").strip() != b"sha1":
+        raise ArchiveError(f"Repositories in SHA-256 format are not supported. {PLAIN_IMPORT}")
     if git(source, "rev-parse", "--is-shallow-repository").strip() == b"true":
         raise ArchiveError("The repository is a shallow clone. Run `git fetch --unshallow` in it first.")
-    if not git(source, "for-each-ref", "--count=1", "refs/heads", "refs/tags"):
-        raise ArchiveError("The repository has no commits. Import it without --history.")
-    git(source, "bundle", "create", "-q", str(bundle), *CONTENTS)
-    # CLAUDE:  Unlike symbolic-ref, this succeeds without a current branch, printing just "HEAD".
-    branch = git(source, "rev-parse", "--symbolic-full-name", "HEAD").decode().strip()
-    return "" if branch == "HEAD" else branch
+    try:
+        git(source, "rev-parse", "-q", "--verify", "HEAD^{commit}")
+    except ArchiveError:
+        raise ArchiveError(f"The current branch has no commits. {PLAIN_IMPORT}") from None
+    # CLAUDE:  "S" marks files outside a sparse checkout, and lower case those which git was told to assume unchanged.
+    marks = {line[:1] for line in git(source, "ls-files", "-v", "-z").split(b"\0") if line}
+    if any(mark == b"S" or mark.islower() for mark in marks):
+        raise ArchiveError(f"The repository is a sparse checkout, or git disregards some of its files. {PLAIN_IMPORT}")
+    entries = git(source, "ls-files", "-s", "-z") + git(source, "ls-tree", "-r", "-z", "HEAD")
+    if any(line.startswith(b"160000 ") for line in entries.split(b"\0")):
+        raise ArchiveError(f"The repository has submodules, in which git would not see Claude's changes. {PLAIN_IMPORT}")
+    attributes = git(source, "check-attr", "-z", "--stdin", "filter", stdin=git(source, "ls-files", "-z")).split(b"\0")
+    if set(attributes[2::3]) - {b"unspecified", b"unset"}:
+        raise ArchiveError(f"The repository uses Git LFS or another filter, which the sandbox lacks. {PLAIN_IMPORT}")
+
+
+# ================================== CLAUDE ===================================
+# Packs the history of a repository on the host, having checked that it can be
+# both imported and exported again.
+#
+# source: the project's directory.
+# directory: a temporary directory for the bundle.
+# Throws ArchiveError if the repository is unsuitable or git fails, and OSError
+# if a file cannot be read or written.
+# =============================================================================
+def create_bundle(source: Path, directory: Path) -> Bundle:
+    check_repository(source)
+    file = directory / "bundle"
+    names = git(source, "for-each-ref", "--format=%(refname)", "refs/heads", "refs/tags")
+    git(source, "bundle", "create", "-q", str(file), "--stdin", stdin=b"HEAD\n" + names)
+    packed = {line.partition(b" ")[2] for line in git(source, "bundle", "list-heads", str(file)).splitlines()}
+    if packed != {b"HEAD", *names.splitlines()}:
+        raise ArchiveError(f"Git could not pack all branches and tags. {PLAIN_IMPORT}")
+
+    current = git(source, "rev-parse", "--symbolic-full-name", "HEAD").strip()
+    try:
+        # CLAUDE:  Podman passes arguments on as JSON, which cannot represent anything else.
+        branch = "" if current == b"HEAD" else current.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ArchiveError(f"The name of the current branch is not valid UTF-8. {PLAIN_IMPORT}") from None
+    rehearsal = directory / "rehearsal"
+    rehearsal.mkdir()
+    try:
+        add_history(rehearsal, file, branch)
+    except ArchiveError as error:
+        raise ArchiveError(f"This history could be imported but never exported again. {PLAIN_IMPORT}\n{error}") from None
+
+    target, fetch = references(branch, [os.fsdecode(name) for name in names.splitlines()])
+    return Bundle(
+        file,
+        target,
+        fetch,
+        [setting(source, name) for name in SETTINGS],
+        private_rules(source, "exclude", "core.excludesFile", "ignore"),
+        private_rules(source, "attributes", "core.attributesFile", "attributes"),
+        changes(git(source, "--no-optional-locks", *STATUS)),
+    )
 
 
 # ================================== CLAUDE ===================================
@@ -164,27 +365,33 @@ def create_bundle(source: Path, bundle: Path) -> str:
 # directory: the exported files, which cannot include a .git.
 # bundle: the bundle made by BUNDLE_SCRIPT.
 # branch: the full name of the current branch according to the sandbox, or "".
+# conversions: values for the settings in CONVERSIONS according to the sandbox.
+#     Without them, all files might seem to have changed line endings.
 # Throws ArchiveError if the history is damaged or unsafe.
 # =============================================================================
-def add_history(directory: Path, bundle: Path, branch: str) -> None:
+def add_history(directory: Path, bundle: Path, branch: str, conversions: dict[str, str] | None = None) -> None:
     # CLAUDE:  The empty template avoids installing hooks which the user may have configured for new repositories.
     git(directory, "init", "-q", "--template=")
     # CLAUDE:  Links in old commits could point anywhere on the host. This checks them out as plain text files.
     git(directory, "config", "core.symlinks", "false")
     # CLAUDE:  Exported files are never executable, which would otherwise appear as a change to every script.
     git(directory, "config", "core.fileMode", "false")
+    for name, value in (conversions or {}).items():
+        if value in CONVERSIONS[name]:
+            git(directory, "config", name, value)
+    heads = [os.fsdecode(line.partition(b" ")[2]) for line in git(directory, "bundle", "list-heads", str(bundle)).splitlines()]
+    target, fetch = references(branch, heads)
     # CLAUDE:  fsckObjects rejects malformed objects, and files which would end up inside .git.
     options = ["-q", "--no-tags", "--no-recurse-submodules", "--update-head-ok", "--no-write-fetch-head"]
-    git(directory, "-c", "fetch.fsckObjects=true", "fetch", *options, str(bundle), *references(branch))
+    git(directory, "-c", "fetch.fsckObjects=true", "fetch", *options, str(bundle), *fetch)
     if contains_head(directory):
         raise ArchiveError(
             "The git history could not be copied: it contains a file or directory called HEAD, which could make git "
             "run untrusted programs. Export without --history instead."
         )
 
-    branch = branch or DETACHED_BRANCH
-    branches = git(directory, "for-each-ref", "--format=%(refname)", "refs/heads").decode().splitlines()
-    if branch not in branches:
+    branches = os.fsdecode(git(directory, "for-each-ref", "--format=%(refname)", "refs/heads")).splitlines()
+    if target not in branches:
         raise ArchiveError("The git history could not be copied: its current branch is missing.")
-    git(directory, "symbolic-ref", "HEAD", branch)
+    git(directory, "symbolic-ref", "HEAD", target)
     git(directory, "read-tree", "HEAD")
