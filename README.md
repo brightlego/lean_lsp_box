@@ -23,11 +23,19 @@ Requires Podman and uv.
    uv run lean-lsp-box build-image --no-mathlib   # optional, for projects without Mathlib
    ```
 
-2. In Claude Desktop, open Settings > Developer > Edit Config, add the following, and restart Claude Desktop:
+2. In Claude Desktop, open Settings > Local MCP servers and click "Edit config". This leads to `claude_desktop_config.json`,
+   which recent versions on Windows keep in `%LOCALAPPDATA%\Claude-Data\claude_pzs8sxrjxfjjc\`. Add the `mcpServers` entry
+   below beside the settings already there, separated by a comma, rather than replacing the file:
 
    ```json
    {"mcpServers": {"lean": {"command": "wsl.exe", "args": ["-d", "FedoraLinux-44", "--exec", "/home/YOUR-NAME/.local/bin/uv", "run", "--directory", "/home/YOUR-NAME/code/lean_lsp_box", "lean-lsp-box", "serve"]}}}
    ```
+
+3. Quit Claude Desktop completely, including from the system tray, and open it again. `lean` should now be listed under
+   Settings > Local MCP servers. If it failed to start, "View logs" there shows why; the logs are in
+   `%LOCALAPPDATA%\Claude\logs`.
+
+The names and paths above are those of Claude Desktop 20.3155. Older versions have the button under Settings > Developer.
 
 ## Use
 
