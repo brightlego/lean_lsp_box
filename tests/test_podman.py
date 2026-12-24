@@ -1,6 +1,11 @@
+import asyncio
+import os
+
+import pytest
+
 from lean_lsp_box import podman
 from lean_lsp_box.podman import Image
-from lean_lsp_box.projects import Requirements
+from lean_lsp_box.projects import ProjectError, Requirements
 
 T = "leanprover/lean4:v4.37.1"
 PLAIN = Image("plain", T, {})
@@ -22,22 +27,47 @@ def test_choose_image():
     assert not MATHLIB.provides(changed) and not MATHLIB.indexes(changed)
 
 
-def test_isolation_flags(tmp_path):
-    needs = Requirements(T, {"mathlib": "a"})
-    arguments = podman.server_arguments("n", tmp_path, MATHLIB, needs, "12g")
+def test_isolation_flags():
+    arguments = podman.server_arguments("n", "volume", MATHLIB, Requirements(T, {"mathlib": "a"}), "12g")
     options = arguments[: arguments.index("mathlib")]
     for flag in ("--network=none", "--cap-drop=all", "--security-opt=no-new-privileges", "--memory=12g", "--rm"):
         assert flag in options
-    assert f"--mount=type=bind,source={tmp_path},destination=/project" in options
-    assert "--mount=type=tmpfs,destination=/project/.git,readonly=true" in options
     assert "--env=LEAN_LOOGLE_LOCAL=true" in options and "--env=LEAN_LOOGLE_LOCAL_ONLY=true" in options
-    # CLAUDE:  Guards against a future option quietly widening what the sandbox can reach.
-    assert sum("type=bind" in option for option in options) == 2
-    assert not any("privileged" in option and "no-new" not in option for option in options)
+    # CLAUDE:  Guards against a future option sharing a directory of the host with the sandbox.
+    binds = [option for option in options if "type=bind" in option]
+    assert len(binds) == 2 and all(f"source={podman.SOURCES}/box_" in bind and "readonly=true" in bind for bind in binds)
+    assert not any(option.startswith(("-v", "--volume", "--privileged")) for option in options)
 
 
-def test_existing_git_is_read_only(tmp_path):
-    (tmp_path / ".git").mkdir()
-    arguments = podman.project_arguments(tmp_path, PLAIN, False)
-    assert f"--mount=type=bind,source={tmp_path}/.git,destination=/project/.git,readonly=true" in arguments
-    assert not any("type=image" in argument for argument in arguments)
+def test_volume_names():
+    assert podman.Store("s").volume("a") == "s-project-a"
+    with pytest.raises(ProjectError):
+        podman.Store().volume("a,readonly=false")
+
+
+def test_uninterrupted_survives_cancellation():
+    finished = []
+
+    async def work():
+        await asyncio.sleep(0.05)
+        finished.append(True)
+
+    async def scenario():
+        caller = asyncio.create_task(podman.uninterrupted(work()))
+        await asyncio.sleep(0.01)
+        caller.cancel()
+        await asyncio.wait([caller])
+        assert caller.cancelled() and not finished
+        await podman.settle()
+        assert finished
+
+    asyncio.run(scenario())
+
+
+def test_timeout(tmp_path, monkeypatch):
+    fake = tmp_path / "podman"
+    fake.write_text("#!/bin/sh\nexec sleep 30\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    with pytest.raises(podman.PodmanError, match="longer than"):
+        asyncio.run(podman.podman(["x"], timeout=0.2))

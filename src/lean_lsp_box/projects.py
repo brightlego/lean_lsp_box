@@ -1,23 +1,17 @@
 # ================================== CLAUDE ===================================
-# Validation and inspection of projects, on the host.
+# Validation of project names and of what a project says about itself.
 #
-# Everything inside a project directory may have been written by untrusted Lean
-# code from an earlier session. This module is therefore the only host code to
-# look inside one, and it never follows symlinks while doing so.
+# The host never opens a project's files. They are read by box_helper.py inside
+# a container, and this module checks the text which comes back. That text may
+# have been written by untrusted Lean code, so nothing here takes it on trust.
 # =============================================================================
 from __future__ import annotations
 
 import json
-import os
 import re
-import stat
 from dataclasses import dataclass, field
-from pathlib import Path
 
-DEFAULT_ROOT = Path.home() / "lean-projects"
-MAX_METADATA_BYTES = 1024 * 1024
-
-# CLAUDE:  A leading letter rules out "..", hidden directories and names which look like options to Podman.
+# CLAUDE:  A leading letter rules out "..", hidden files and names which look like options to Podman.
 NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
 TOOLCHAIN = re.compile(r"leanprover/lean4:[A-Za-z0-9][A-Za-z0-9.-]{0,63}")
 REVISION = re.compile(r"[0-9a-f]{40}")
@@ -41,20 +35,27 @@ class ProjectError(Exception):
 # packages: revisions of the locked Git dependencies, by package name.
 # shareable: whether an image's packages could stand in for the project's own.
 #     False if there are local dependencies or a non-standard packages directory.
+# missing: locked packages which have not been downloaded into the project.
 # =============================================================================
 @dataclass(frozen=True)
 class Requirements:
     toolchain: str
     packages: dict[str, str] = field(default_factory=dict)
     shareable: bool = True
+    missing: tuple[str, ...] = ()
 
+    # ================================ CLAUDE =================================
+    # The locked revision of Mathlib, or None if the project does not use it.
+    #
+    # Never throws.
+    # =========================================================================
     @property
     def mathlib(self) -> str | None:
         return self.packages.get("mathlib")
 
 
 # ================================== CLAUDE ===================================
-# Checks a project's name, and nothing else.
+# Checks a project's name.
 #
 # name: the name supplied by Claude or the user.
 # Throws ProjectError if it is not acceptable.
@@ -82,110 +83,16 @@ def module_name(name: str) -> str:
 
 
 # ================================== CLAUDE ===================================
-# Reads a small file from a project without trusting it in any way.
+# Checks the text of a lean-toolchain file.
 #
-# O_NOFOLLOW stops a symlink from exposing another host file, O_NONBLOCK stops a
-# FIFO from hanging the server, and the limit stops a vast file from exhausting
-# memory.
-#
-# path: the file, whose parent must be a checked project directory.
-# Returns None if the file does not exist.
-# Throws ProjectError if it is anything but a small regular UTF-8 file.
+# text: the contents, or anything else if the file could not be read.
+# Throws ProjectError if it does not name an official Lean 4 release. The value
+# is not repeated, as a planted symlink can make it the text of another file.
 # =============================================================================
-def read_untrusted(path: Path) -> str | None:
-    try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-    except FileNotFoundError:
-        return None
-    except OSError:
-        raise ProjectError(f"{path.name} must be a readable, regular file.") from None
-    with os.fdopen(descriptor, "rb") as file:
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            raise ProjectError(f"{path.name} must be a readable, regular file.")
-        data = file.read(MAX_METADATA_BYTES + 1)
-    if len(data) > MAX_METADATA_BYTES:
-        raise ProjectError(f"{path.name} is too large.")
-    try:
-        return data.decode("utf-8")
-    except UnicodeDecodeError:
-        raise ProjectError(f"{path.name} is not valid UTF-8.") from None
-
-
-# ================================== CLAUDE ===================================
-# Describes what kind of file is at a path, without following symlinks.
-#
-# path: the path to examine.
-# Returns "missing", "directory", "file", "symlink" or "other".
-# Throws OSError if the parent directory is inaccessible.
-# =============================================================================
-def kind(path: Path) -> str:
-    try:
-        mode = path.lstat().st_mode
-    except (FileNotFoundError, NotADirectoryError):
-        return "missing"
-    if stat.S_ISLNK(mode):
-        return "symlink"
-    if stat.S_ISDIR(mode):
-        return "directory"
-    return "file" if stat.S_ISREG(mode) else "other"
-
-
-# ================================== CLAUDE ===================================
-# Finds an existing project.
-#
-# root: the projects directory.
-# name: the project's name.
-# Throws ProjectError if the name is invalid, if there is no such directory, or
-# if the project, its .git or its .lake is a symlink. A symlink could redirect a
-# mount to some other part of the host.
-# =============================================================================
-def find_project(root: Path, name: str) -> Path:
-    path = root.resolve() / check_name(name)
-    found = kind(path)
-    if found == "missing":
-        raise ProjectError(f"There is no project called {name!r}.")
-    if found != "directory":
-        raise ProjectError(f"{name!r} is not a plain directory. Symlinked projects are not supported.")
-    if kind(path / ".git") not in ("missing", "directory", "file"):
-        raise ProjectError(f"The .git of {name!r} is not a plain file or directory, so it cannot be protected.")
-    if kind(path / ".lake") not in ("missing", "directory"):
-        raise ProjectError(f"The .lake of {name!r} is not a plain directory.")
-    return path
-
-
-# ================================== CLAUDE ===================================
-# Lists the Lean projects in the projects directory.
-#
-# root: the projects directory, which need not exist yet.
-# Returns pairs of name and toolchain, the latter being None if unreadable.
-# Throws OSError if the directory is inaccessible.
-# =============================================================================
-def list_projects(root: Path) -> list[tuple[str, str | None]]:
-    if not root.is_dir():
-        return []
-    result = []
-    for path in sorted(root.iterdir()):
-        if not NAME.fullmatch(path.name) or kind(path) != "directory" or kind(path / "lean-toolchain") == "missing":
-            continue
-        try:
-            result.append((path.name, read_toolchain(path)))
-        except ProjectError:
-            result.append((path.name, None))
-    return result
-
-
-# ================================== CLAUDE ===================================
-# Reads a project's toolchain.
-#
-# path: a project directory.
-# Throws ProjectError if there is none or it is not an official Lean 4 release.
-# The invalid value is not repeated, as it may not be what it claims to be.
-# =============================================================================
-def read_toolchain(path: Path) -> str:
-    text = read_untrusted(path / "lean-toolchain")
+def parse_toolchain(text: object) -> str:
     if text is None:
         raise ProjectError("This is not a Lean project: it has no lean-toolchain file.")
-    if not TOOLCHAIN.fullmatch(text.strip()):
+    if not isinstance(text, str) or not TOOLCHAIN.fullmatch(text.strip()):
         raise ProjectError("lean-toolchain does not name an official toolchain (leanprover/lean4:...).")
     return text.strip()
 
@@ -198,7 +105,7 @@ def read_toolchain(path: Path) -> str:
 # Requirements.
 # Throws ProjectError if the manifest is malformed.
 # =============================================================================
-def parse_manifest(text: str) -> tuple[dict[str, str], bool]:
+def parse_manifest(text: object) -> tuple[dict[str, str], bool]:
     packages: dict[str, str] = {}
     try:
         manifest = json.loads(text)
@@ -220,26 +127,18 @@ def parse_manifest(text: str) -> tuple[dict[str, str], bool]:
 # ================================== CLAUDE ===================================
 # Determines what a project needs.
 #
-# path: a project directory.
-# Throws ProjectError if its toolchain or manifest is missing or malformed.
+# inspection: the reply of box_helper.py's "inspect" operation.
+# Throws ProjectError if the toolchain or lakefile is missing, or if anything is
+# malformed.
 # =============================================================================
-def read_requirements(path: Path) -> Requirements:
-    toolchain = read_toolchain(path)
-    if kind(path / "lakefile.toml") != "file" and kind(path / "lakefile.lean") != "file":
+def parse_requirements(inspection: dict) -> Requirements:
+    toolchain = parse_toolchain(inspection.get("toolchain"))
+    if inspection.get("lakefile") is not True:
         raise ProjectError("This is not a Lean project: it has no lakefile.")
-    text = read_untrusted(path / "lake-manifest.json")
+    manifest = inspection.get("manifest")
     # CLAUDE:  A project without dependencies may legitimately lack a manifest.
-    packages, shareable = parse_manifest(text) if text is not None else ({}, True)
-    return Requirements(toolchain, packages, shareable)
-
-
-# ================================== CLAUDE ===================================
-# Lists locked packages which have not been downloaded into the project.
-#
-# path: a project directory.
-# requirements: the result of read_requirements.
-# Throws OSError if the project is inaccessible.
-# =============================================================================
-def missing_packages(path: Path, requirements: Requirements) -> list[str]:
-    directory = path / ".lake" / "packages"
-    return sorted(name for name in requirements.packages if kind(directory / name) != "directory")
+    packages, shareable = parse_manifest(manifest) if manifest is not None else ({}, True)
+    present = inspection.get("present")
+    if not isinstance(present, list):
+        raise ProjectError("The project could not be inspected.")
+    return Requirements(toolchain, packages, shareable, tuple(sorted(name for name in packages if name not in present)))

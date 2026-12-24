@@ -109,11 +109,34 @@ def test_encoding_and_crlf_survive(project, prefix, codec):
     assert path.read_bytes() == prefix + "p\r\nq\r\n".encode(codec)
 
 
-def test_mixed_endings_untouched(project):
+@pytest.mark.parametrize(
+    "before,old,new,after",
+    [
+        (b"a\r\nb\nc\n", "c", "d", b"a\r\nb\nd\n"),
+        (b"a\r\nb\nc\n", "a\nb", "a\nx", b"a\r\nx\nc\n"),
+        # CLAUDE:  The quoted lines around an insertion keep their own endings.
+        (b"a\r\nb\nc\n", "a\nb\nc", "a\nnew\nb\nc", b"a\r\nnew\r\nb\nc\n"),
+        (b"a\nb\nc\r\nd\n", "b\nc\nd", "c\nd", b"a\nc\r\nd\n"),
+    ],
+)
+def test_mixed_endings(project, before, old, new, after):
     path = project / "a"
-    path.write_bytes(b"a\r\nb\nc\n")
-    box.op_edit("a", "c", "d", seen(path))
-    assert path.read_bytes() == b"a\r\nb\nd\n"
+    path.write_bytes(before)
+    box.op_edit("a", old, new, seen(path))
+    assert path.read_bytes() == after
+
+
+def test_inspect(project):
+    assert box.op_inspect() == {"toolchain": None, "manifest": None, "lakefile": False, "present": []}
+    (project / "lean-toolchain").write_text("t\n")
+    (project / "lakefile.lean").write_text("")
+    (project / ".lake/packages/m").mkdir(parents=True)
+    result = box.op_inspect()
+    assert result["toolchain"] == "t\n" and result["lakefile"] and result["present"] == ["m"]
+    (project / "lean-toolchain").unlink()
+    os.mkfifo(project / "lean-toolchain")
+    with pytest.raises(ToolError):
+        box.op_inspect()
 
 
 # CLAUDE:  Two modules of differing age, plus one in .lake, which is ignored by git as in real projects.
@@ -121,7 +144,8 @@ def test_mixed_endings_untouched(project):
 def tree(project):
     (project / ".gitignore").write_text("/.lake\n")
     (project / ".lake/packages/m").mkdir(parents=True)
-    (project / "src").mkdir()
+    (project / "src/deep").mkdir(parents=True)
+    (project / "src/deep/skipped.txt").write_text("")
     for age, name in enumerate(["src/New.lean", "Old.lean", ".lake/packages/m/M.lean"]):
         (project / name).write_text("theorem foo\nfoo bar\nend\n")
         os.utime(project / name, (1000 - age, 1000 - age))
@@ -131,6 +155,8 @@ def tree(project):
 def test_glob(tree):
     assert box.op_glob("**/*.lean")["text"].split("\n") == [f"{tree}/src/New.lean", f"{tree}/Old.lean"]
     assert box.op_glob(f"{tree}/src/*.lean")["text"] == f"{tree}/src/New.lean"
+    # CLAUDE:  A single-level pattern must not descend, whether it is absolute or relative.
+    assert box.op_glob(f"{tree}/src/*.txt")["text"] == box.op_glob("src/*.txt")["text"] == "No files found"
     inner = f"{tree}/.lake/packages/m/M.lean"
     assert box.op_glob("**/*.lean", f"{tree}/.lake/packages")["text"] == inner
     assert box.op_glob(f"{tree}/.lake/**/*.lean")["text"] == inner

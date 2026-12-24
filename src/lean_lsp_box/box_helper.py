@@ -1,15 +1,15 @@
 # ================================== CLAUDE ===================================
-# File operations, executed INSIDE the project container.
+# File operations, executed INSIDE a container.
 #
 # Doing this work in the container, rather than on the host, means that a
 # symlink planted by untrusted Lean code can only ever resolve to a file of the
-# container. The host merely relays JSON.
+# container.
 #
-# The module is mounted into the container and run with the system's Python, so
-# it must only use the standard library.
-#
-# Protocol: one JSON object {"op": ..., "args": {...}} on stdin, and one JSON
-# object on stdout, holding either "error" or the fields of the result.
+# The file tools are called by box_server.py. The remaining operations are for
+# projects which are not open: run as a program, this module reads one JSON
+# object {"op": ..., "args": {...}} from stdin, and prints one holding either
+# "error" or the fields of the result. It only uses the standard library, so
+# that this works with the system's Python.
 # =============================================================================
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ MAX_LINE_CHARS = 2000
 # CLAUDE:  Roughly 25,000 tokens, the limit which Claude Code applies to its own Read tool.
 MAX_OUTPUT_CHARS = 100_000
 MAX_TEXT_BYTES = 10 * 1024 * 1024
+MAX_METADATA_BYTES = 1024 * 1024
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 GLOB_LIMIT = 100
 GREP_LIMIT = 250
@@ -150,8 +151,7 @@ def is_crlf(text: str) -> bool:
 
 
 # ================================== CLAUDE ===================================
-# Hashes contents, so that the host can detect a file changing between calls. A
-# hash is used rather than the modification time because Lean code can set the
+# Hashes contents, to detect a file changing between calls. A hash is used rather than the modification time because Lean code can set the
 # latter at will, and because builds may touch files without changing them.
 #
 # data: the contents of the file.
@@ -226,8 +226,8 @@ def op_read(file_path: str, offset: int = 1, limit: int = DEFAULT_LINES) -> dict
 #
 # file_path: the path as supplied by Claude.
 # Returns the resolved path.
-# Throws ToolError outside the project, and within .git (which is read-only) and
-# .lake (where changes to shared packages would silently vanish on closing).
+# Throws ToolError outside the project, and within .git (which is never
+# exported) and .lake (where changes to shared packages would vanish on closing).
 # =============================================================================
 def writable(file_path: str) -> Path:
     try:
@@ -304,6 +304,33 @@ def op_write(file_path: str, content: str, seen: dict[str, str]) -> dict:
 
 
 # ================================== CLAUDE ===================================
+# Gives replacement text the line endings of the text which it replaces, so that
+# an edit does not alter lines which Claude merely quoted as context.
+#
+# new: the replacement, whose own endings are disregarded.
+# old: the text being replaced, as it is in the file.
+# text: the whole file, consulted if old is a single line.
+# Never throws.
+# =============================================================================
+def with_endings(new: str, old: str, text: str) -> str:
+    endings = re.findall(r"\r?\n", old)
+    old_lines, new_lines = re.split(r"\r?\n", old), re.split(r"\r?\n", new)
+    default = endings[0] if endings else "\r\n" if is_crlf(text) else "\n"
+    result = [default] * (len(new_lines) - 1)
+    shared = min(len(endings), len(result))
+    # CLAUDE:  An ending belongs to the line before it when counting from the top, and vice versa from the bottom.
+    for index in range(shared):
+        if old_lines[index] != new_lines[index]:
+            break
+        result[index] = endings[index]
+    for index in range(1, shared + 1):
+        if old_lines[-index] != new_lines[-index]:
+            break
+        result[-index] = endings[-index]
+    return "".join(line + ending for line, ending in zip(new_lines, [*result, ""]))
+
+
+# ================================== CLAUDE ===================================
 # The Edit tool.
 #
 # file_path: the file to change.
@@ -327,34 +354,34 @@ def op_edit(
         return op_write(file_path, new_string, seen)
 
     text, codec = decode(load_seen(path, seen), path)
-    crlf = is_crlf(text)
-    if crlf:
-        # CLAUDE:  Read shows plain newlines, so old_string can only match the text in that form.
-        text = text.replace("\r\n", "\n")
-        old_string = old_string.replace("\r\n", "\n")
-        new_string = new_string.replace("\r\n", "\n")
-    count = text.count(old_string)
-    if count == 0:
+    # CLAUDE:  Read shows every ending as a plain newline, so Claude cannot know which one to put into old_string.
+    lines = re.split(r"\r?\n", old_string)
+    matches = list(re.finditer(r"\r?\n".join(re.escape(line) for line in lines), text))
+    if not matches:
         raise ToolError(f"String to replace not found in file.\nString: {old_string}")
-    if count > 1 and not replace_all:
+    if len(matches) > 1 and not replace_all:
         raise ToolError(
-            f"Found {count} matches of the string to replace, but replace_all is false. To replace all "
+            f"Found {len(matches)} matches of the string to replace, but replace_all is false. To replace all "
             "occurrences, set replace_all to true. To replace only one, provide more context to identify "
             f"it uniquely.\nString: {old_string}"
         )
 
-    start = text[: text.index(old_string)].count("\n")
-    updated = text.replace(old_string, new_string)
-    data = encode(updated.replace("\n", "\r\n") if crlf else updated, codec)
+    pieces, position = [], 0
+    for match in matches:
+        pieces += [text[position : match.start()], with_endings(new_string, match.group(), text)]
+        position = match.end()
+    updated = "".join([*pieces, text[position:]])
+    data = encode(updated, codec)
     replace_file(path, data)
 
     message = f"The file {path} has been updated."
     if replace_all:
-        message += f" All {count} occurrence(s) were replaced."
+        message += f" All {len(matches)} occurrence(s) were replaced."
     else:
+        start = text.count("\n", 0, matches[0].start())
         begin = max(start - 4, 0)
         end = start + new_string.count("\n") + 5
-        snippet = number(updated.split("\n")[begin:end], begin + 1)
+        snippet = number(updated.replace("\r\n", "\n").split("\n")[begin:end], begin + 1)
         if len(snippet) <= MAX_OUTPUT_CHARS:
             message += f" Here is a snippet of the result:\n{snippet}"
     return {"path": str(path), "sha256": digest(data), "text": message}
@@ -431,7 +458,8 @@ def op_glob(pattern: str, path: str | None = None) -> dict:
         literal = 0
         while literal < len(parts) - 1 and not re.search(r"[*?\[{]", parts[literal]):
             literal += 1
-        path, pattern = str(Path(*parts[:literal])), "/".join(parts[literal:])
+        # CLAUDE:  The leading slash is needed because a glob without any slash would match at every depth.
+        path, pattern = str(Path(*parts[:literal])), "/" + "/".join(parts[literal:])
     root = search_root(path)
     if not root.is_dir():
         raise ToolError(f"{root} is not a directory.")
@@ -545,14 +573,35 @@ def op_create(name: str, module: str) -> dict:
     return {"text": "\n".join(str(PROJECT / file) for file in files)}
 
 
-OPERATIONS = {
-    "read": op_read,
-    "write": op_write,
-    "edit": op_edit,
-    "glob": op_glob,
-    "grep": op_grep,
-    "create": op_create,
-}
+# ================================== CLAUDE ===================================
+# Reads a small text file on behalf of the host.
+#
+# path: the file to read.
+# Returns None if the file does not exist.
+# Throws ToolError if it is too large or is not a text file.
+# =============================================================================
+def metadata(path: Path) -> str | None:
+    if not os.path.lexists(path):
+        return None
+    return decode(read_bytes(path, MAX_METADATA_BYTES), path)[0]
+
+
+# ================================== CLAUDE ===================================
+# Gathers what the host must know in order to choose an image.
+#
+# Throws ToolError if a file is unsuitable, and OSError on I/O failure.
+# =============================================================================
+def op_inspect() -> dict:
+    packages = PROJECT / ".lake" / "packages"
+    return {
+        "toolchain": metadata(PROJECT / "lean-toolchain"),
+        "manifest": metadata(PROJECT / "lake-manifest.json"),
+        "lakefile": any((PROJECT / name).is_file() for name in ("lakefile.toml", "lakefile.lean")),
+        "present": [path.name for path in packages.iterdir() if path.is_dir()] if packages.is_dir() else [],
+    }
+
+
+OPERATIONS = {"create": op_create, "inspect": op_inspect}
 
 
 # ================================== CLAUDE ===================================

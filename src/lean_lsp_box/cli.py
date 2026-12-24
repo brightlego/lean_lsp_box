@@ -1,6 +1,7 @@
 # ================================== CLAUDE ===================================
 # The command line. Apart from `serve`, these commands are for the user alone:
-# they access the network, and Claude has no tool with which to call them.
+# they access the network or
+# the host's files, and Claude has no tool with which to call them.
 # =============================================================================
 from __future__ import annotations
 
@@ -17,8 +18,9 @@ from pathlib import Path
 from mcp.client import Client
 from mcp.client.stdio import StdioServerParameters
 
-from lean_lsp_box import podman, projects
-from lean_lsp_box.podman import PodmanError
+from lean_lsp_box import archive, podman, projects
+from lean_lsp_box.archive import ArchiveError
+from lean_lsp_box.podman import PodmanError, Store
 from lean_lsp_box.projects import ProjectError
 from lean_lsp_box.server import TOOLS_FILE, serve
 
@@ -79,7 +81,7 @@ async def save_tools(image: str) -> None:
         *podman.base_arguments(podman.container_name("tools"), "1g"),
         f"--env=LEAN_MCP_DISABLED_TOOLS={','.join(podman.ONLINE_TOOLS)}",
         image,
-        *podman.SERVER_COMMAND,
+        *podman.LEAN_SERVER_COMMAND,
     ]
     async with Client(StdioServerParameters(command="podman", args=arguments, env=podman.environment())) as client:
         tools = (await client.list_tools()).tools
@@ -96,7 +98,8 @@ async def save_tools(image: str) -> None:
 # =============================================================================
 async def build_image(options: argparse.Namespace) -> None:
     if options.from_project:
-        requirements = projects.read_requirements(projects.find_project(options.projects_dir, options.from_project))
+        volume = await options.store.find(options.from_project)
+        requirements = await podman.inspect(volume, (await podman.require_images())[0])
         toolchain, mathlib = requirements.toolchain, requirements.mathlib
     else:
         mathlib = options.mathlib_tag
@@ -139,10 +142,11 @@ async def build_image(options: argparse.Namespace) -> None:
 # Throws ProjectError or PodmanError on failure.
 # =============================================================================
 async def fetch(options: argparse.Namespace) -> None:
-    path = projects.find_project(options.projects_dir, options.name)
-    # CLAUDE:  The manifest is not consulted, as it may be the very thing which needs updating.
-    requirements = projects.Requirements(projects.read_toolchain(path))
-    image = podman.choose_image(await podman.list_images(), requirements)
+    volume = await options.store.find(options.name)
+    images = await podman.require_images()
+    # CLAUDE:  Only the toolchain matters here. The manifest may be the very thing which needs updating.
+    inspection = await podman.run_helper(volume, images[0], "inspect", {})
+    image = podman.choose_image(images, projects.Requirements(projects.parse_toolchain(inspection.get("toolchain"))))
     if image is None:
         raise ProjectError(
             f"No image exists for this project. Run: lean-lsp-box build-image --from-project {options.name}"
@@ -150,36 +154,134 @@ async def fetch(options: argparse.Namespace) -> None:
     for package in options.update:
         if not projects.PACKAGE.fullmatch(package):
             raise ProjectError(f"{package!r} is not a valid package name.")
-    if options.update:
+    if options.update or inspection.get("manifest") is None:
         resolve = ["lake", "update", *options.update]
-    elif projects.kind(path / "lake-manifest.json") == "missing":
-        resolve = ["lake", "update"]
     else:
         resolve = ["lake", "resolve-deps"]
 
+    # ================================ CLAUDE =================================
+    # Runs a command on the project, in a container with network access.
+    #
+    # command: the command and its arguments.
+    # Throws PodmanError if it fails.
+    # =========================================================================
     def run(command: list[str]) -> None:
-        name = podman.container_name(options.name)
-        base = podman.base_arguments(name, podman.DEFAULT_MEMORY, network=True)
-        podman_visibly([*base, *podman.project_arguments(path, image, False), image.identifier, *command])
+        base = podman.base_arguments(podman.container_name(options.name), podman.DEFAULT_MEMORY, network=True)
+        podman_visibly([*base, *podman.volume_arguments(volume), image.identifier, *command])
 
     run(resolve)
-    if projects.read_requirements(projects.find_project(options.projects_dir, options.name)).mathlib:
+    if (await podman.inspect(volume, image)).mathlib:
         run(["lake", "exe", "cache", "get"])
     print("Done.")
 
 
 # ================================== CLAUDE ===================================
-# Parses an option which names the projects directory.
+# The import command.
+#
+# options: the parsed command line.
+# Throws ProjectError if the directory is no Lean project or the name is taken,
+# and PodmanError or OSError if copying fails.
+# =============================================================================
+async def import_project(options: argparse.Namespace) -> None:
+    source = options.path.expanduser().resolve()
+    if not (source / "lean-toolchain").is_file():
+        raise ProjectError(f"{source} is not a Lean project: it has no lean-toolchain file.")
+    name = projects.check_name(options.name or source.name)
+    image = (await podman.require_images())[0]
+    volume = await options.store.create(name)
+    try:
+        container = podman.container_name(name)
+        command = [*podman.base_arguments(container, "1g"), *podman.volume_arguments(volume), image.identifier]
+        # CLAUDE:  The options stop tar from trying to restore owners, for which the container lacks the privilege.
+        command += ["tar", "--extract", "--directory=/project", "--no-same-owner", "--no-same-permissions"]
+        process = subprocess.Popen(["podman", *command], env=podman.environment(), stdin=subprocess.PIPE)
+        assert process.stdin is not None
+        try:
+            archive.pack(source, process.stdin)
+        except BrokenPipeError:
+            # CLAUDE:  tar stopped early, for which its exit status and visible error message account.
+            pass
+        except BaseException:
+            process.kill()
+            raise
+        finally:
+            try:
+                process.stdin.close()
+            except BrokenPipeError:
+                pass
+            status = process.wait()
+        if status != 0:
+            raise PodmanError("The project could not be copied; see the output above.")
+        requirements = await podman.inspect(volume, image)
+    except BaseException:
+        await podman.remove_container(container)
+        await options.store.discard(name)
+        raise
+    print(f"Imported {source} as {name!r}. The original is unchanged, and the two are not kept in step.")
+
+    best = podman.choose_image(await podman.list_images(), requirements)
+    if best is None:
+        print(f"Before opening it, run: lean-lsp-box build-image --from-project {name}")
+    if requirements.missing and not (best and best.provides(requirements)):
+        print(f"Before opening it, run: lean-lsp-box fetch {name}")
+
+
+# ================================== CLAUDE ===================================
+# The export command.
+#
+# options: the parsed command line.
+# Throws ProjectError if there is no such project, ArchiveError if its contents
+# are unsafe or too large, and PodmanError or OSError if copying fails.
+# =============================================================================
+async def export_project(options: argparse.Namespace) -> None:
+    volume = await options.store.find(options.name)
+    image = (await podman.require_images())[0]
+    destination = options.path.expanduser().absolute()
+    container = podman.container_name(options.name)
+    command = [
+        "podman",
+        *podman.base_arguments(container, "1g"),
+        *podman.volume_arguments(volume, read_only=True),
+        image.identifier,
+        # CLAUDE:  These exclusions merely save time. What may reach the host is decided by archive.unpack.
+        *["tar", "--create", "--directory=/project", "--hard-dereference", "--exclude=.lake", "--exclude=.git", "."],
+    ]
+    process = subprocess.Popen(
+        command, env=podman.environment(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE
+    )
+    assert process.stdout is not None
+    try:
+        skipped = archive.unpack(process.stdout, destination)
+        # CLAUDE:  Lets tar finish writing its padding, as it would otherwise fail on the closed pipe.
+        process.stdout.read(1024 * 1024)
+    except BaseException:
+        process.kill()
+        await podman.remove_container(container)
+        raise
+    finally:
+        process.stdout.close()
+        status = process.wait()
+    if status != 0:
+        raise PodmanError(f"Copying ended with an error, so {destination} may be incomplete.")
+    print(f"Exported {options.name!r} to {destination}.")
+    if skipped:
+        print("Skipped links, and names which are special to git or Lake:")
+        print("\n".join(f"  {entry}" for entry in skipped[:50]))
+        if len(skipped) > 50:
+            print(f"  ... and {len(skipped) - 50} more")
+    print("Review the files before opening them in an editor or running lake, as either executes the project's code.")
+
+
+# ================================== CLAUDE ===================================
+# Parses the option which names the store.
 #
 # value: the text given by the user.
-# Throws argparse.ArgumentTypeError if Podman could not mount from it: a comma
-# would end the path early in the syntax of --mount.
+# Throws argparse.ArgumentTypeError if it cannot be part of a volume's name.
 # =============================================================================
-def projects_directory(value: str) -> Path:
-    path = Path(value).expanduser().absolute()
-    if "," in str(path.resolve()):
-        raise argparse.ArgumentTypeError("the path must not contain a comma")
-    return path
+def parse_store(value: str) -> Store:
+    if not projects.NAME.fullmatch(value):
+        raise argparse.ArgumentTypeError("use letters, digits, hyphens and underscores, starting with a letter")
+    return Store(value)
 
 
 # ================================== CLAUDE ===================================
@@ -204,18 +306,27 @@ def main() -> None:
     fetching.add_argument("name")
     fetching.add_argument("--update", action="append", default=[], metavar="PACKAGE", help="add or update a dependency")
 
-    for command in (serving, building, fetching):
-        command.add_argument("--projects-dir", type=projects_directory, default=projects.DEFAULT_ROOT)
+    importing = commands.add_parser("import", help="copy a project from a directory into the sandbox")
+    importing.add_argument("path", type=Path)
+    importing.add_argument("--name", help="the project's new name (default: that of the directory)")
+
+    exporting = commands.add_parser("export", help="copy a project from the sandbox into a new directory")
+    exporting.add_argument("name")
+    exporting.add_argument("path", type=Path, help="the directory to create")
+
+    for command in (serving, building, fetching, importing, exporting):
+        command.add_argument(
+            "--store", type=parse_store, default=Store(), help="use a separate set of projects (default: lean-lsp-box)"
+        )
 
     options = parser.parse_args()
+    actions = {"build-image": build_image, "fetch": fetch, "import": import_project, "export": export_project}
     try:
         if options.command == "serve":
-            asyncio.run(serve(options.projects_dir, options.memory))
-        elif options.command == "build-image":
-            asyncio.run(build_image(options))
+            asyncio.run(serve(options.store, options.memory))
         else:
-            asyncio.run(fetch(options))
-    except (ProjectError, PodmanError, OSError) as error:
+            asyncio.run(actions[options.command](options))
+    except (ProjectError, PodmanError, ArchiveError, OSError) as error:
         sys.exit(f"lean-lsp-box: {error}")
     except KeyboardInterrupt:
         sys.exit(130)

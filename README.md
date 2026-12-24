@@ -2,12 +2,14 @@
 
 An MCP server which lets Claude Desktop create, open and work on Lean 4 projects through
 [lean-lsp-mcp](https://github.com/oOo0oOo/lean-lsp-mcp). Since that executes arbitrary code, every project runs in its
-own rootless Podman container, without network access and with nothing but the project mounted. Mathlib, Loogle and its
+own rootless Podman container, without network access or any directory of the host. Projects are kept in Podman volumes,
+and you copy them in and out with `import` and `export`. Mathlib, Loogle and its
 index are built into the image.
 
 ```
-Claude Desktop -> wsl.exe -> lean-lsp-box serve -> podman run -> lean-lsp-mcp
-                             (trusted, on the host)              (sandboxed)
+Claude Desktop -> wsl.exe -> lean-lsp-box serve -+-> lean-lsp-mcp    lean_* tools
+                             (trusted, on host)  +-> box_server.py   Read, Write, Edit, Glob, Grep
+                                                     (both in the project's container)
 ```
 
 ## Setup
@@ -29,8 +31,16 @@ Requires Podman and uv.
 
 ## Use
 
-Projects live in `~/lean-projects` (change this with `--projects-dir`). Claude can create projects there, or open
-existing ones which you place there. One project is open at a time.
+Claude can create projects, and open any which exist. One project is open at a time. To move projects in and out:
+
+```bash
+uv run lean-lsp-box import ~/code/my-project             # or with --name NEW_NAME
+uv run lean-lsp-box export my-project ~/code/my-project-copy
+```
+
+Both make a copy, and the copies are not kept in step. `import` leaves out `.git` and `.lake`. `export` needs a new
+directory, and also leaves out links and anything called `HEAD`; see Security. To bring changes back into a git repository,
+export beside it, compare, and copy over what you want.
 
 Some things need the network, or run for long, and are therefore left to you. Claude will tell you when they are needed:
 
@@ -39,6 +49,10 @@ Some things need the network, or run for long, and are therefore left to you. Cl
 | The project uses another version of Lean or Mathlib | `uv run lean-lsp-box build-image --from-project NAME` |
 | The project's dependencies have not been downloaded | `uv run lean-lsp-box fetch NAME` |
 | A dependency was added to the lakefile, or needs updating | `uv run lean-lsp-box fetch NAME --update PACKAGE` |
+
+Projects exist only in Podman, as volumes called `lean-lsp-box-project-NAME`. **Export what you want to keep**:
+`podman volume prune` and `podman system reset` delete them. To delete one deliberately, use
+`podman volume rm lean-lsp-box-project-NAME`.
 
 If a project's locked packages all match the image, the image's copies are used. Otherwise the project needs its own copy
 of every package, including several gigabytes for Mathlib.
@@ -49,21 +63,25 @@ behave like Claude Code's; and the `lean_*` tools, except the three which depend
 
 ## Security
 
-Sandboxed code has no network, no capabilities, and limits on memory and processes. It sees only the open project, whose
-`.git` is read-only. Be aware of what remains:
+Sandboxed code has no network, no capabilities, and limits on memory and processes. It sees the open project, and no files
+of the host. Everything the host receives from it is treated as untrusted.
 
-- **Do not trust a project on the host merely because it was sandboxed.** Opening it in an editor, or running `lake`
-  outside the sandbox, executes its code. Review the changes first, and delete `.lake/build`, which could have been tampered with.
-- Sandboxed code can change or delete anything in the open project, apart from `.git`. Commit regularly.
-- Only the top-level `.git` is protected. Beware of running git inside subdirectories which contain their own.
-- `fetch` runs the project's Lake configuration **with** network access.
+`export` is the one way for files to reach the host. It creates plain, non-executable files in a new directory, and skips
+links, `.git`, `.lake` and `HEAD`. The last is because git treats any directory containing `HEAD`, `objects` and `refs` as a
+repository, and runs programs named in its configuration.
+
+Be aware of what remains:
+
+- **An exported project is still untrusted code.** Opening it in an editor, or running `lake` on it outside the sandbox,
+  executes it. Review it first, including the lakefile and any editor settings.
+- `import` copies everything else in the directory, so files such as `.env` become visible to Claude and to sandboxed code.
+- Sandboxed code can change or delete anything in the open project.
+- `fetch` runs the project's Lake configuration **with** network access, so it could send out the project's contents.
 - Containers share the kernel of WSL, so the isolation is weaker than that of a virtual machine.
-
-Opening a project without a `.git` leaves an empty `.git` directory behind. This is harmless, and `git init` works as usual.
 
 ## Development
 
 ```bash
 uv run pytest                  # unit tests
-uv run pytest -m integration   # real containers; needs both images
+uv run pytest -m integration -n 4   # real containers, in about a minute; needs both images
 ```

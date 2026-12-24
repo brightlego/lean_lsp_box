@@ -9,7 +9,10 @@ dependencies = ["mcp>=2.2,<3"]
 lean-lsp-box = "lean_lsp_box.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = [
+    "pytest>=8",
+    "pytest-xdist>=3.9.0",
+]
 
 [build-system]
 requires = ["hatchling"]

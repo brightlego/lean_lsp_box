@@ -1,7 +1,10 @@
 # ================================== CLAUDE ===================================
-# Everything that concerns Podman: the command lines, the images and running
-# one-off commands. The isolation of untrusted code rests on base_arguments and
-# project_arguments, so all containers must be started through them.
+# Everything that concerns Podman: the command lines, the images, the volumes
+# which hold the projects, and running one-off commands.
+#
+# The isolation of untrusted code rests on base_arguments and volume_arguments,
+# so all containers must be started through them. No directory of the host is
+# ever mounted: only two read-only files of this program.
 # =============================================================================
 from __future__ import annotations
 
@@ -9,24 +12,33 @@ import asyncio
 import json
 import os
 import secrets
+from collections.abc import Coroutine
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
-from lean_lsp_box.projects import Requirements, kind
+from lean_lsp_box.projects import ProjectError, Requirements, check_name, parse_requirements
 
-HELPER = Path(__file__).with_name("box_helper.py")
+SOURCES = Path(__file__).parent
+INNER_FILES = ("box_helper.py", "box_server.py")
 HELPER_COMMAND = ["/usr/bin/python3", "-I", "/opt/box/box_helper.py"]
-SERVER_COMMAND = ["lean-lsp-mcp"]
+FILE_SERVER_COMMAND = ["/opt/venv/bin/python", "/opt/box/box_server.py"]
+LEAN_SERVER_COMMAND = ["lean-lsp-mcp"]
 
 REPOSITORY = "localhost/lean-lsp-box"
 LABEL_TOOLCHAIN = "lean-lsp-box.toolchain"
 LABEL_PACKAGES = "lean-lsp-box.packages"
 
+DEFAULT_STORE = "lean-lsp-box"
 DEFAULT_MEMORY = "12g"
+ONE_OFF_TIMEOUT = 120
 # CLAUDE:  These send queries to online services, which containers cannot reach.
 ONLINE_TOOLS = ("lean_leansearch", "lean_leanfinder", "lean_hammer_premise")
 # CLAUDE:  A hostile container must not be able to exhaust the host's memory through its output.
 MAX_REPLY_BYTES = 64 * 1024 * 1024
+
+# CLAUDE:  asyncio keeps only weak references to tasks, so clean-up in progress must be held on to here.
+_cleanups: set[asyncio.Task[Any]] = set()
 
 
 class PodmanError(Exception):
@@ -72,6 +84,32 @@ class Image:
 
 
 # ================================== CLAUDE ===================================
+# Runs clean-up work so that it completes even if the caller is cancelled. The
+# MCP library cancels a request by interrupting every await in it, including any
+# in a `finally` block, which could otherwise leave a container running.
+#
+# work: the coroutine to run.
+# Returns its result, if the caller survives to receive it.
+# Throws whatever the coroutine throws.
+# =============================================================================
+async def uninterrupted(work: Coroutine[Any, Any, Any]) -> Any:
+    task = asyncio.create_task(work)
+    _cleanups.add(task)
+    task.add_done_callback(_cleanups.discard)
+    return await asyncio.shield(task)
+
+
+# ================================== CLAUDE ===================================
+# Waits for clean-up which outlived its caller.
+#
+# Never throws: failures belong to the calls which started the work.
+# =============================================================================
+async def settle() -> None:
+    if _cleanups:
+        await asyncio.wait(set(_cleanups))
+
+
+# ================================== CLAUDE ===================================
 # The environment for Podman processes. Rootless Podman needs the two session
 # variables, which the MCP client library would otherwise strip.
 #
@@ -103,8 +141,8 @@ def choose_image(images: list[Image], requirements: Requirements) -> Image | Non
 # Options common to all containers.
 #
 # There is no --user: rootless Podman maps the container's root to the
-# unprivileged host user, so files in the project keep their owner. Mapping some
-# other user with --userns=keep-id could make Podman copy the entire image.
+# unprivileged host user. Mapping some other user with --userns=keep-id could
+# make Podman copy the entire image.
 #
 # name: the container's name.
 # memory: the limit, in Podman's notation.
@@ -130,57 +168,50 @@ def base_arguments(name: str, memory: str, network: bool = False) -> list[str]:
 
 
 # ================================== CLAUDE ===================================
-# Mounts for a project.
+# Mounts for a project and for the programs which run beside it.
 #
-# path: a directory returned by find_project.
-# image: supplies the packages.
-# share_packages: whether to mount the image's packages over the project's.
-# Throws OSError if the project is inaccessible.
+# volume: the volume holding the project.
+# read_only: whether to protect the project from changes.
+# Never throws.
 # =============================================================================
-def project_arguments(path: Path, image: Image, share_packages: bool) -> list[str]:
-    arguments = [
-        f"--mount=type=bind,source={path},destination=/project",
-        f"--mount=type=bind,source={HELPER},destination=/opt/box/box_helper.py,readonly=true",
+def volume_arguments(volume: str, read_only: bool = False) -> list[str]:
+    return [
+        f"--mount=type=volume,source={volume},destination=/project,readonly={'true' if read_only else 'false'}",
+        *(
+            f"--mount=type=bind,source={SOURCES / file},destination=/opt/box/{file},readonly=true"
+            for file in INNER_FILES
+        ),
     ]
-    # ================================ CLAUDE =================================
-    # Git runs programs named in .git/config and .git/hooks. Were .git writable,
-    # or could it be created, sandboxed code could thus have the user's next git
-    # command run something outside the sandbox.
-    # =========================================================================
-    if kind(path / ".git") == "missing":
-        arguments.append("--mount=type=tmpfs,destination=/project/.git,readonly=true")
-    else:
-        arguments.append(f"--mount=type=bind,source={path}/.git,destination=/project/.git,readonly=true")
-    if share_packages:
+
+
+# ================================== CLAUDE ===================================
+# The complete command for a project's container, whose main process is
+# lean-lsp-mcp. The file server is started in it separately.
+#
+# name: the container's name.
+# volume: the volume holding the project.
+# image: the image chosen for the project.
+# requirements: the needs of the project.
+# memory: the memory limit.
+# Never throws.
+# =============================================================================
+def server_arguments(name: str, volume: str, image: Image, requirements: Requirements, memory: str) -> list[str]:
+    arguments = [*base_arguments(name, memory), *volume_arguments(volume)]
+    if image.provides(requirements):
         # CLAUDE:  Lake insists on writing lock files here. rw=true sends writes to an overlay which is then discarded.
         arguments.append(
             f"--mount=type=image,source={image.identifier},destination=/project/.lake/packages,"
             "subpath=/opt/template/.lake/packages,rw=true"
         )
-    return arguments
-
-
-# ================================== CLAUDE ===================================
-# The complete command for a project's lean-lsp-mcp server.
-#
-# name: the container's name.
-# path: a directory returned by find_project.
-# image: the image chosen for the project.
-# requirements: the needs of the project.
-# memory: the memory limit.
-# Throws OSError if the project is inaccessible.
-# =============================================================================
-def server_arguments(name: str, path: Path, image: Image, requirements: Requirements, memory: str) -> list[str]:
     return [
-        *base_arguments(name, memory),
-        *project_arguments(path, image, image.provides(requirements)),
+        *arguments,
         "--env=LEAN_PROJECT_PATH=/project",
         "--env=LEAN_LOG_LEVEL=WARNING",
         f"--env=LEAN_MCP_DISABLED_TOOLS={','.join(ONLINE_TOOLS)}",
         f"--env=LEAN_LOOGLE_LOCAL={'true' if image.indexes(requirements) else 'false'}",
         "--env=LEAN_LOOGLE_LOCAL_ONLY=true",
         image.identifier,
-        *SERVER_COMMAND,
+        *LEAN_SERVER_COMMAND,
     ]
 
 
@@ -195,14 +226,49 @@ def container_name(project: str) -> str:
 
 
 # ================================== CLAUDE ===================================
+# Reads a stream to its end.
+#
+# stream: the output of a process.
+# Throws PodmanError once the limit is exceeded, whereas communicate() would
+# accept any amount.
+# =============================================================================
+async def _read(stream: asyncio.StreamReader) -> bytes:
+    chunks, size = [], 0
+    while chunk := await stream.read(65536):
+        size += len(chunk)
+        if size > MAX_REPLY_BYTES:
+            raise PodmanError("The container produced too much output.")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+# ================================== CLAUDE ===================================
+# Writes all input to a process and closes it.
+#
+# stream: the process's standard input.
+# data: what to write.
+# Never throws if the process ends early, as its exit status explains matters
+# better than a broken pipe would.
+# =============================================================================
+async def _write(stream: asyncio.StreamWriter, data: bytes) -> None:
+    try:
+        stream.write(data)
+        await stream.drain()
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+    stream.close()
+
+
+# ================================== CLAUDE ===================================
 # Runs a Podman command to completion.
 #
 # arguments: the arguments for Podman.
 # stdin: data for its standard input.
+# timeout: the number of seconds to allow.
 # Returns its standard output.
-# Throws PodmanError if it fails, or if its output is unreasonably large.
+# Throws PodmanError if it fails, takes too long or produces too much output.
 # =============================================================================
-async def podman(arguments: list[str], stdin: bytes = b"") -> bytes:
+async def podman(arguments: list[str], stdin: bytes = b"", timeout: float = ONE_OFF_TIMEOUT) -> bytes:
     process = await asyncio.create_subprocess_exec(
         "podman",
         *arguments,
@@ -212,34 +278,17 @@ async def podman(arguments: list[str], stdin: bytes = b"") -> bytes:
         env=environment(),
     )
     assert process.stdin and process.stdout and process.stderr
-
-    # CLAUDE:  Reads up to a limit and then kills, whereas communicate() would accept any amount.
-    async def read(stream: asyncio.StreamReader) -> bytes:
-        chunks, size = [], 0
-        while chunk := await stream.read(65536):
-            size += len(chunk)
-            if size > MAX_REPLY_BYTES:
-                process.kill()
-                raise PodmanError("The container produced too much output.")
-            chunks.append(chunk)
-        return b"".join(chunks)
-
-    async def write() -> None:
-        try:
-            process.stdin.write(stdin)
-            await process.stdin.drain()
-        except (BrokenPipeError, ConnectionResetError):
-            # CLAUDE:  The process ended early. Its exit status explains matters better than this would.
-            pass
-        process.stdin.close()
-
     try:
-        output, errors, _ = await asyncio.gather(read(process.stdout), read(process.stderr), write())
-        status = await process.wait()
-    except BaseException:
+        async with asyncio.timeout(timeout):
+            output, errors, _ = await asyncio.gather(
+                _read(process.stdout), _read(process.stderr), _write(process.stdin, stdin)
+            )
+            status = await process.wait()
+    except TimeoutError:
+        raise PodmanError(f"podman {arguments[0]} took longer than {timeout:.0f} seconds.") from None
+    finally:
         if process.returncode is None:
             process.kill()
-        raise
     if status != 0:
         detail = errors.decode("utf-8", "replace").strip()[-4000:]
         raise PodmanError(detail or f"podman {arguments[0]} failed with status {status}")
@@ -261,6 +310,18 @@ async def list_images() -> list[Image]:
 
 
 # ================================== CLAUDE ===================================
+# Lists the images, insisting that there be one.
+#
+# Throws ProjectError if none has been built, and PodmanError if Podman fails.
+# =============================================================================
+async def require_images() -> list[Image]:
+    images = await list_images()
+    if not images:
+        raise ProjectError("No sandbox image exists yet. The user must run: lean-lsp-box build-image")
+    return images
+
+
+# ================================== CLAUDE ===================================
 # Removes a container, if it still exists.
 #
 # name: the container's name.
@@ -271,56 +332,114 @@ async def remove_container(name: str) -> None:
 
 
 # ================================== CLAUDE ===================================
-# Interprets the output of box_helper.py. Lean code in the same container could
-# tamper with it, so its shape is checked, and its contents count merely as text.
+# The projects, each of which is a Podman volume.
 #
-# output: what the helper printed.
-# Throws PodmanError if it is not a JSON object.
+# name: the prefix of the volumes' names. Tests use one of their own, so that
+#     they cannot affect the user's projects.
 # =============================================================================
-def parse_reply(output: bytes) -> dict:
+@dataclass(frozen=True)
+class Store:
+    name: str = DEFAULT_STORE
+
+    # ================================ CLAUDE =================================
+    # The volume belonging to a project, whether or not it exists.
+    #
+    # project: the project's name.
+    # Throws ProjectError if the name is invalid.
+    # =========================================================================
+    def volume(self, project: str) -> str:
+        return f"{self.name}-project-{check_name(project)}"
+
+    # ================================ CLAUDE =================================
+    # Lists the names of all projects.
+    #
+    # Throws PodmanError if Podman fails.
+    # =========================================================================
+    async def list(self) -> list[str]:
+        prefix = f"{self.name}-project-"
+        volumes = (await podman(["volume", "ls", "--format={{.Name}}"])).decode().split()
+        return sorted(volume.removeprefix(prefix) for volume in volumes if volume.startswith(prefix))
+
+    # ================================ CLAUDE =================================
+    # Finds an existing project's volume. Without this check, Podman would
+    # silently create an empty volume when asked to mount a missing one.
+    #
+    # project: the project's name.
+    # Throws ProjectError if the name is invalid or there is no such project.
+    # =========================================================================
+    async def find(self, project: str) -> str:
+        volume = self.volume(project)
+        if project not in await self.list():
+            raise ProjectError(f"There is no project called {project!r}.")
+        return volume
+
+    # ================================ CLAUDE =================================
+    # Creates an empty project. Podman refuses to create a volume twice, so two
+    # simultaneous attempts cannot both succeed.
+    #
+    # project: the project's name.
+    # Throws ProjectError if the name is invalid or taken, and PodmanError if
+    # Podman fails.
+    # =========================================================================
+    async def create(self, project: str) -> str:
+        volume = self.volume(project)
+        if project in await self.list():
+            raise ProjectError(f"{project!r} already exists. Choose another name, or open it.")
+        await podman(["volume", "create", volume])
+        return volume
+
+    # ================================ CLAUDE =================================
+    # Deletes a project. Only used to undo a creation which failed.
+    #
+    # project: the project's name.
+    # Throws PodmanError if the volume is in use.
+    # =========================================================================
+    async def discard(self, project: str) -> None:
+        await podman(["volume", "rm", self.volume(project)])
+
+
+# ================================== CLAUDE ===================================
+# Carries out one operation of box_helper.py in a container of its own. No code
+# from the project is run, and there is no other process to interfere.
+#
+# volume: the volume holding the project.
+# image: any image, or for "create" the one whose template to use.
+# operation: the name of the operation.
+# arguments: its arguments.
+# Throws PodmanError if it fails or the reply is not a JSON object.
+# =============================================================================
+async def run_helper(volume: str, image: Image, operation: str, arguments: dict[str, Any]) -> dict:
+    name = container_name("helper")
+    command = [
+        *base_arguments(name, "1g"),
+        *volume_arguments(volume, read_only=operation == "inspect"),
+        image.identifier,
+        *HELPER_COMMAND,
+    ]
+    try:
+        output = await podman(command, json.dumps({"op": operation, "args": arguments}).encode())
+    except BaseException:
+        # CLAUDE:  Ending the podman command does not necessarily end the container which it started.
+        await uninterrupted(remove_container(name))
+        raise
     try:
         reply = json.loads(output)
     except (ValueError, RecursionError):
         reply = None
     if not isinstance(reply, dict):
         raise PodmanError("The container returned an invalid reply.")
-    return reply
-
-
-# ================================== CLAUDE ===================================
-# Carries out a file operation in a running container.
-#
-# name: the container's name.
-# operation: an operation of box_helper.py.
-# arguments: its arguments.
-# Throws PodmanError if the container has stopped or the helper crashed.
-# Expected failures are instead reported in the reply's "error" field.
-# =============================================================================
-async def run_helper(name: str, operation: str, arguments: dict) -> dict:
-    request = json.dumps({"op": operation, "args": arguments}).encode()
-    return parse_reply(await podman(["exec", "--interactive", name, *HELPER_COMMAND], request))
-
-
-# ================================== CLAUDE ===================================
-# Fills a new project directory from an image's template, in a container of its
-# own because the project cannot be opened before it has a lakefile.
-#
-# path: the new, empty directory.
-# image: the image whose template to use.
-# name: the package's name.
-# module: the root module's name.
-# Throws PodmanError if this fails.
-# =============================================================================
-async def create_from_template(path: Path, image: Image, name: str, module: str) -> dict:
-    request = json.dumps({"op": "create", "args": {"name": name, "module": module}}).encode()
-    arguments = [
-        *base_arguments(container_name(name), "1g"),
-        f"--mount=type=bind,source={path},destination=/project",
-        f"--mount=type=bind,source={HELPER},destination=/opt/box/box_helper.py,readonly=true",
-        image.identifier,
-        *HELPER_COMMAND,
-    ]
-    reply = parse_reply(await podman(arguments, request))
     if "error" in reply:
         raise PodmanError(str(reply["error"]))
     return reply
+
+
+# ================================== CLAUDE ===================================
+# Determines what a project needs.
+#
+# volume: the volume holding the project.
+# image: any image.
+# Throws ProjectError if the project is unsuitable, and PodmanError if the
+# container fails.
+# =============================================================================
+async def inspect(volume: str, image: Image) -> Requirements:
+    return parse_requirements(await run_helper(volume, image, "inspect", {}))

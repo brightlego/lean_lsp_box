@@ -29,15 +29,34 @@ def tool(name: str, description: str, required: list[str], read_only: bool, prop
     )
 
 
-# CLAUDE:  Shortcuts for the parameter schemas below.
+# ================================== CLAUDE ===================================
+# The schema of a string parameter.
+#
+# description: the text shown to Claude.
+# extra: further JSON schema keywords, such as enum.
+# Never throws.
+# =============================================================================
 def text(description: str, **extra: Any) -> dict[str, Any]:
     return {"type": "string", "description": description, **extra}
 
 
+# ================================== CLAUDE ===================================
+# The schema of an integer parameter.
+#
+# description: the text shown to Claude.
+# minimum: the least permitted value.
+# Never throws.
+# =============================================================================
 def integer(description: str, minimum: int = 0) -> dict[str, Any]:
     return {"type": "integer", "description": description, "minimum": minimum}
 
 
+# ================================== CLAUDE ===================================
+# The schema of a boolean parameter.
+#
+# description: the text shown to Claude.
+# Never throws.
+# =============================================================================
 def boolean(description: str) -> dict[str, Any]:
     return {"type": "boolean", "description": description}
 
@@ -45,7 +64,7 @@ def boolean(description: str) -> dict[str, Any]:
 PROJECT_NAME = text("The project's name: letters, digits, hyphens and underscores, starting with a letter.")
 
 PROJECT_TOOLS = [
-    tool("list_projects", "List the Lean projects which can be opened, with their toolchains.", [], True, {}),
+    tool("list_projects", "List the Lean projects which can be opened.", [], True, {}),
     tool(
         "create_project",
         "Create a new Lean project and open it, closing any open project. With Mathlib, everything is preinstalled.",
@@ -56,7 +75,7 @@ PROJECT_TOOLS = [
     tool(
         "open_project",
         "Open an existing Lean project in its own sandbox, closing any open project. Only one can be open at a time. "
-        "This may take a minute. The project then appears at /project.",
+        "The project then appears at /project.",
         ["name"],
         False,
         {"name": PROJECT_NAME},

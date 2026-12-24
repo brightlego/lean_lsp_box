@@ -1,32 +1,63 @@
 # ================================== CLAUDE ===================================
 # End-to-end tests against real containers. They need images built by
-# `lean-lsp-box build-image` (with Mathlib), and are run with
-# `uv run pytest -m integration`.
+# `lean-lsp-box build-image`, both with and without Mathlib, and are run with
+# `uv run pytest -m integration -n 4`.
 #
-# All projects are made in a temporary directory, never in ~/lean-projects.
+# Every test keeps its projects in a store of its own, never in the user's.
 # =============================================================================
 import asyncio
 import getpass
+import json
 import os
+import secrets
 import subprocess
 import sys
 import time
 from contextlib import asynccontextmanager
 
+import anyio
 import pytest
 from mcp.client import Client
 from mcp.client.stdio import StdioServerParameters
 
 pytestmark = pytest.mark.integration
 
+# CLAUDE:  The time limit of file tools is shortened to keep the test of a stuck file server quick.
+PROGRAM = [
+    sys.executable,
+    "-c",
+    "from lean_lsp_box import cli, server; server.FILE_TOOL_TIMEOUT = 8; cli.main()",
+]
 
-# CLAUDE:  Starts the server as Claude Desktop would, giving tests a function which returns (failed, text).
+
+# ================================== CLAUDE ===================================
+# Provides an unused store, and afterwards deletes the projects made in it.
+#
+# Throws CalledProcessError if a project is still in use, meaning that a
+# container was left running.
+# =============================================================================
+@pytest.fixture
+def store():
+    name = f"itest-{secrets.token_hex(4)}"
+    yield name
+    volumes = subprocess.run(["podman", "volume", "ls", "-q"], capture_output=True, text=True, check=True).stdout
+    for volume in volumes.split():
+        if volume.startswith(f"{name}-project-"):
+            subprocess.run(["podman", "volume", "rm", volume], check=True, capture_output=True)
+
+
+# ================================== CLAUDE ===================================
+# Starts the server as Claude Desktop would.
+#
+# store: the store to use.
+# Yields a function which calls a tool and returns whether it failed, and its
+# text. The client is available as its attribute.
+# Throws whatever the client library does if the server fails.
+# =============================================================================
 @asynccontextmanager
-async def serving(root):
+async def serving(store):
     parameters = StdioServerParameters(
-        command=sys.executable,
-        args=["-c", "from lean_lsp_box.cli import main; main()", "serve", "--projects-dir", str(root)],
-        env=dict(os.environ),
+        command=PROGRAM[0], args=[*PROGRAM[1:], "serve", "--store", store], env=dict(os.environ)
     )
     async with Client(parameters) as client:
 
@@ -41,20 +72,56 @@ async def serving(root):
         yield call
 
 
-# CLAUDE:  Containers belonging to the given projects, so that a server in use by the user does not affect the tests.
-def containers(*names):
-    output = subprocess.run(["podman", "ps", "-a", "--format={{.Names}}"], capture_output=True, text=True, check=True)
-    return [line for line in output.stdout.split() if any(line.startswith(f"lean-lsp-box-{name}-") for name in names)]
+# ================================== CLAUDE ===================================
+# Lists the containers which use projects of a store.
+#
+# store: the store.
+# project: restricts the list to one project.
+# Throws CalledProcessError if Podman fails.
+# =============================================================================
+def containers(store, project=""):
+    listing = subprocess.run(["podman", "ps", "-a", "--format=json"], capture_output=True, text=True, check=True)
+    prefix = f"{store}-project-{project}"
+    found = []
+    for name in [entry["Names"][0] for entry in json.loads(listing.stdout)]:
+        details = subprocess.run(["podman", "inspect", name], capture_output=True, text=True)
+        # CLAUDE:  Containers of tests running in parallel may vanish between the two commands.
+        if details.returncode == 0 and any(
+            mount.get("Name", "").startswith(prefix) for mount in json.loads(details.stdout)[0]["Mounts"]
+        ):
+            found.append(name)
+    return found
 
 
-# CLAUDE:  Runs Lean code in the sandbox and returns everything it printed.
-async def lean(call, body):
-    return (await call("lean_run_code", code=f"import Lean\nopen IO\n{body}"))[1]
+# ================================== CLAUDE ===================================
+# Runs one of the user's commands.
+#
+# arguments: the command line.
+# Returns the exit status, and everything printed.
+# Throws TimeoutExpired if it hangs.
+# =============================================================================
+def run(*arguments):
+    result = subprocess.run([*PROGRAM, *map(str, arguments)], capture_output=True, text=True, timeout=120)
+    print(result.stdout, result.stderr)
+    return result.returncode, result.stdout + result.stderr
 
 
-def test_proof(tmp_path):
+# ================================== CLAUDE ===================================
+# Runs a shell script from Lean, in the way that malicious code might.
+#
+# call: the function yielded by serving.
+# script: the script, without double quotes.
+# Returns everything printed.
+# Throws whatever call does.
+# =============================================================================
+async def shell(call, script):
+    code = f'import Lean\n#eval do IO.println (← IO.Process.output {{cmd := "sh", args := #["-c", "{script}"]}}).stdout'
+    return (await call("lean_run_code", code=code))[1]
+
+
+def test_proof(store):
     async def scenario():
-        async with serving(tmp_path) as call:
+        async with serving(store) as call:
             names = {tool.name for tool in (await call.client.list_tools()).tools}
             assert {"Read", "Edit", "open_project", "lean_goal", "lean_loogle", "lean_run_code"} <= names
             assert "lean_leansearch" not in names
@@ -83,9 +150,9 @@ def test_proof(tmp_path):
     asyncio.run(scenario())
 
 
-def test_search(tmp_path):
+def test_search(store):
     async def scenario():
-        async with serving(tmp_path) as call:
+        async with serving(store) as call:
             assert not (await call("create_project", name="itest-search"))[0]
             failed, text = await call("lean_loogle", query="Nat.add_comm")
             assert not failed and "Fin.cast_addNat" in text
@@ -95,104 +162,172 @@ def test_search(tmp_path):
             assert "/Mathlib/Algebra/" in text
             assert "No files" in (await call("Grep", pattern="to_additive"))[1]
 
-            # CLAUDE:  An edit made on the host must not be overwritten unseen.
+            # CLAUDE:  Lean code must not have its changes to a file overwritten unseen.
             file = "/project/ItestSearch.lean"
-            assert not (await call("Read", file_path=file))[0]
-            (tmp_path / "itest-search/ItestSearch.lean").write_text("import Mathlib.Logic.Basic\n")
+            assert not (await call("Read", file_path=file, limit=5.0))[0]
+            await shell(call, "echo changed > /project/ItestSearch.lean")
             failed, text = await call("Write", file_path=file, content="x")
             assert failed and "modified since" in text
 
     asyncio.run(scenario())
 
 
-def test_switching(tmp_path):
+def test_switching(store):
     async def scenario():
-        async with serving(tmp_path) as call:
+        async with serving(store) as call:
             assert (await call("Read", file_path="/project/x"))[0]
             assert (await call("lean_goal", file_path="/project/x", line=1))[0]
             assert not (await call("create_project", name="itest-one"))[0]
             assert (await call("create_project", name="itest-one"))[0]
             assert (await call("open_project", name="../itest-one"))[0]
-            assert len(containers("itest-one")) == 1
+            assert (await call("open_project", name="missing"))[0]
+            assert len(containers(store)) == 1
             assert not (await call("create_project", name="itest_two", mathlib=False))[0]
-            assert containers("itest-one") == [] and len(containers("itest_two")) == 1
+            assert containers(store, "itest-one") == [] and len(containers(store, "itest_two")) == 1
             failed, text = await call("lean_build")
             assert not failed and "error:" not in text
-            _, text = await call("list_projects")
-            assert "itest-one" in text and "itest_two" in text
+            assert (await call("list_projects"))[1].split() == ["itest-one", "itest_two"]
             assert not (await call("close_project"))[0]
-            assert containers("itest_two") == []
+            assert containers(store) == []
             assert not (await call("open_project", name="itest-one"))[0]
-        # CLAUDE:  The Mathlib files must have come from the image, rather than being copied into the project.
-        assert not any((tmp_path / "itest-one/.lake/packages").iterdir())
-        assert containers("itest-one", "itest_two") == []
+        assert containers(store) == []
 
     asyncio.run(scenario())
 
 
-def test_containment(tmp_path):
-    (tmp_path / "itest-other").mkdir()
-    (tmp_path / "itest-other/secret").write_text("hunter2")
+def test_containment(store, tmp_path):
+    marker = tmp_path / "escaped"
 
     async def scenario():
-        async with serving(tmp_path) as call:
-            assert not (await call("create_project", name="itest-box"))[0]
-            project = tmp_path / "itest-box"
+        async with serving(store) as call:
+            assert not (await call("create_project", name="other", mathlib=False))[0]
+            assert not (await call("Write", file_path="/project/secret", content="hunter2"))[0]
+            assert not (await call("create_project", name="itest-box", mathlib=False))[0]
 
             # CLAUDE:  A positive control: without it, broken code would look like successful containment.
-            assert "itworks" in await lean(call, '#eval println ("it" ++ "works")')
-            _, text = await call("Glob", pattern="*", path="/project")
-            assert "ItestBox.lean" in text
+            assert "itworks" in await shell(call, "echo it''works")
 
-            script = "ls /sys/class/net; ls -a /home /root /mnt; ls /; id -u; grep -i -E 'CapEff|NoNewPrivs' /proc/self/status"
-            text = await lean(
-                call, f'#eval do println (← Process.output {{cmd := "sh", args := #["-c", "{script}"]}}).stdout'
+            text = await shell(
+                call,
+                "ls /sys/class/net; ls -a /home /root /mnt /project; id -u; grep -E 'CapEff|NoNewPrivs' /proc/self/status; "
+                "cat /project/../*/secret; mount | grep -v overlay; echo x > /opt/box/box_server.py && echo TAMPERED",
             )
             assert "eth0" not in text and "tap0" not in text and "lo" in text
-            assert getpass.getuser() not in text and "0000000000000000" in text
-
-            script = "curl -sS -m 5 https://example.com 2>&1; echo code=$?"
-            text = await lean(
-                call, f'#eval do println (← Process.output {{cmd := "sh", args := #["-c", "{script}"]}}).stdout'
-            )
+            assert "0000000000000000" in text and "hunter2" not in text and "TAMPERED" not in text
+            assert f"{Path.home()}/lean" not in text and "/mnt/c" not in text
+            text = await shell(call, "curl -sS -m 5 https://example.com 2>&1; echo code=$?")
             assert "code=" in text and "code=0" not in text
 
-            script = (
-                "cat /project/../itest-other/secret; "
-                "echo x > /project/.git/config && echo GITWRITTEN; mv /project/.git /project/g && echo GITMOVED; "
-                "umount /project/.git && echo GITUNMOUNTED; "
-                "ln -s /etc/hostname /project/hostlink; ln -s /etc/passwd /project/link; echo finished"
-            )
-            text = await lean(
-                call, f'#eval do println (← Process.output {{cmd := "sh", args := #["-c", "{script}"]}}).stdout'
-            )
-            assert "finished" in text and "hunter2" not in text and "GIT" not in text
-            assert list((project / ".git").iterdir()) == []
-
+            await shell(call, "ln -s /etc/passwd /project/link")
             _, text = await call("Read", file_path="/project/link")
             assert "root:" in text and getpass.getuser() not in text
             assert (await call("Write", file_path="/project/link", content="x"))[0]
 
-            # CLAUDE:  A project which turns its own metadata into a link must be refused when next opened.
-            await lean(
+            # CLAUDE:  Poses as a git repository in both ways which used to run a program on the host.
+            await shell(
                 call,
-                '#eval do println (← Process.output {cmd := "sh", args := #["-c", '
-                '"rm /project/lean-toolchain; ln -s /etc/passwd /project/lean-toolchain"]}).stdout',
+                "cd /project; mkdir -p objects refs .git; echo 'ref: refs/heads/main' > HEAD; "
+                f"printf '[core]\\n repositoryformatversion=0\\n worktree=.\\n fsmonitor=touch {marker}\\n' > config; "
+                "cp -r HEAD config objects refs .git/; chmod +x ItestBox.lean; echo ready",
             )
+
+    asyncio.run(scenario())
+    out = tmp_path / "out"
+    status, text = run("export", "itest-box", out, "--store", store)
+    assert status == 0 and "'./link'" in text and "'./HEAD'" in text
+    assert "fsmonitor" in (out / "config").read_text()
+    assert not any((out / name).exists() for name in (".git", "HEAD", "link", ".lake"))
+    assert not (out / "ItestBox.lean").stat().st_mode & 0o111
+    environment = os.environ | {"GIT_CEILING_DIRECTORIES": str(tmp_path)}
+    assert subprocess.run(["git", "status"], cwd=out, env=environment, capture_output=True).returncode != 0
+    assert not marker.exists()
+
+    # CLAUDE:  A project whose metadata became a link must be refused without repeating what it links to.
+    async def relink():
+        async with serving(store) as call:
+            assert not (await call("open_project", name="itest-box"))[0]
+            await shell(call, "ln -sf /etc/passwd /project/lean-toolchain")
             failed, text = await call("open_project", name="itest-box")
             assert failed and "root:" not in text
+
+    asyncio.run(relink())
+
+
+def test_import_and_export(store, tmp_path):
+    source = tmp_path / "my-project"
+    (source / "Sub").mkdir(parents=True)
+    (source / ".git").mkdir()
+    (source / ".git/config").write_text("token")
+    (source / "lean-toolchain").write_text("leanprover/lean4:v4.37.1\n")
+    (source / "lakefile.toml").write_text('name = "p"\ndefaultTargets = ["Sub"]\n[[lean_lib]]\nname = "Sub"\n')
+    (source / "Sub/A.lean").write_text("theorem a : 1 + 1 = 2 := rfl\n")
+    (source / "Sub.lean").write_text("import Sub.A\n")
+    assert run("import", tmp_path, "--store", store)[0] != 0
+    assert run("import", source, "--store", store)[0] == 0
+    assert run("import", source, "--store", store)[0] != 0
+
+    async def scenario():
+        async with serving(store) as call:
+            assert (await call("list_projects"))[1] == "my-project"
+            assert not (await call("open_project", name="my-project"))[0]
+            failed, text = await call("lean_build")
+            assert not failed and '"success": true' in text
+            assert not (await call("Write", file_path="/project/Sub/B.lean", content="-- new\n"))[0]
+            assert "does not exist" in (await call("Glob", pattern="/project/.git/*"))[1]
+            # CLAUDE:  Exporting must also work while the project is open.
+            assert (await asyncio.to_thread(run, "export", "my-project", tmp_path / "out", "--store", store))[0] == 0
+
+    asyncio.run(scenario())
+    assert (tmp_path / "out/Sub/B.lean").read_text() == "-- new\n"
+    assert not (tmp_path / "out/.lake").exists()
+    assert run("export", "my-project", tmp_path / "out", "--store", store)[0] != 0
+    assert run("export", "missing", tmp_path / "out2", "--store", store)[0] != 0
+    assert (source / ".git/config").read_text() == "token" and not (source / "Sub/B.lean").exists()
+    assert containers(store) == []
+
+
+def test_cancelling_leaves_nothing(store):
+    async def scenario():
+        async with serving(store) as call:
+            assert not (await call("create_project", name="itest-cancel"))[0]
+            assert not (await call("close_project"))[0]
+            # CLAUDE:  Different delays, so as to interrupt different stages of opening.
+            for delay in (0.3, 0.8, 1.3, 1.8, 2.5):
+                with anyio.move_on_after(delay):
+                    await call("open_project", name="itest-cancel")
+            assert not (await call("open_project", name="itest-cancel"))[0]
+            assert len(containers(store)) == 1
+            with anyio.move_on_after(1.0):
+                await call("open_project", name="itest-cancel")
+            assert not (await call("close_project"))[0]
+            assert containers(store) == []
 
     asyncio.run(scenario())
 
 
-def test_killed_server_leaves_nothing(tmp_path):
+def test_stopped_file_server(store):
     async def scenario():
-        async with serving(tmp_path) as call:
+        async with serving(store) as call:
+            assert not (await call("create_project", name="itest-stop", mathlib=False))[0]
+            # CLAUDE:  The brackets stop the script from finding, and then freezing, itself.
+            await shell(call, "for p in /proc/[0-9]*; do grep -q box_[s]erver $p/cmdline && kill -STOP ${p#/proc/}; done; echo ok")
+            begun = time.monotonic()
+            failed, text = await call("Read", file_path="/project/lean-toolchain")
+            assert failed and 5 < time.monotonic() - begun < 20 and "open_project" in text
+            assert not (await call("open_project", name="itest-stop"))[0]
+            assert not (await call("Read", file_path="/project/lean-toolchain"))[0]
+
+    asyncio.run(scenario())
+
+
+def test_killed_server_leaves_nothing(store):
+    async def scenario():
+        async with serving(store) as call:
             assert not (await call("create_project", name="itest-kill"))[0]
-            assert len(containers("itest-kill")) == 1
-            subprocess.run(["pkill", "-KILL", "-f", f"serve --projects-dir {tmp_path}"], check=True)
+            assert len(containers(store)) == 1
+            subprocess.run(["pkill", "-KILL", "-f", f"serve --store {store}"], check=True)
             for _ in range(30):
-                if not containers("itest-kill"):
+                if not containers(store):
                     return
                 await asyncio.sleep(1)
             raise AssertionError("the container outlived its server")
