@@ -152,3 +152,9 @@ uv run pytest -m integration -n 4   # real containers, in about a minute; needs 
 ## AI Acknowledgement
 
 The code in this project was primarily developed using Anthropic's Claude Opus 5.6. 
+
+## Licence
+
+Copyright 2026 brightlego. Licensed under the [Apache License, Version 2.0](LICENSE).
+
+The images contain other software, such as Lean, Mathlib, Loogle and lean-lsp-mcp, under licences of its own.
