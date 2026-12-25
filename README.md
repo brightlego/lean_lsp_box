@@ -1,6 +1,6 @@
 # lean-lsp-box
 
-An MCP server which lets Claude Desktop create, open and work on Lean 4 projects through
+An MCP server which lets Claude Desktop (and other LLMs) create, open and work on Lean 4 projects through
 [lean-lsp-mcp](https://github.com/oOo0oOo/lean-lsp-mcp). Since that executes arbitrary code, every project runs in its
 own rootless Podman container, without network access or any directory of the host. Projects are kept in Podman volumes,
 and you copy them in and out with `import` and `export`. Mathlib, Loogle and its
@@ -120,3 +120,7 @@ Be aware of what remains:
 uv run pytest                  # unit tests
 uv run pytest -m integration -n 4   # real containers, in about a minute; needs both images
 ```
+
+## AI Acknowledgement
+
+The code in this project was primarily developed using Anthropic's Claude Opus 5.6. 
