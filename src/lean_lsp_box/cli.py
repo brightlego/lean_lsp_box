@@ -135,7 +135,7 @@ async def build_image(options: argparse.Namespace) -> None:
             ]
         )
     await save_tools(tag)
-    print(f"Built {tag}. Restart Claude Desktop if this was the first image.")
+    print(f"Built {tag}. Restart your MCP client if this was the first image.")
 
 
 # ================================== CLAUDE ===================================
@@ -264,7 +264,7 @@ async def import_project(options: argparse.Namespace) -> None:
             tar = ["tar", "--extract", "--directory=/project", "--no-same-owner"]
             packed = await asyncio.to_thread(copy_in, volume, image, tar, lambda stream: archive.pack(source, stream))
             if bundle is not None:
-                unbundle = ["sh", "-c", history.UNBUNDLE_SCRIPT, "sh", *podman.IDENTITY, *bundle.arguments()]
+                unbundle = ["sh", "-c", history.UNBUNDLE_SCRIPT, "sh", *bundle.arguments()]
                 await asyncio.to_thread(copy_in, volume, image, unbundle, bundle.send)
                 status = [*podman.base_arguments(podman.container_name("import"), "4g"), *podman.volume_arguments(volume)]
                 status += [image.identifier, "git", *history.STATUS]
@@ -408,6 +408,20 @@ async def completely(command: Coroutine[Any, Any, None]) -> None:
 
 
 # ================================== CLAUDE ===================================
+# Parses a name or email address for commits.
+#
+# value: the text given by the user.
+# Throws ArgumentTypeError if git would alter or refuse it, which would otherwise
+# only become apparent at the first commit.
+# =============================================================================
+def identifier(value: str) -> str:
+    # CLAUDE:  Git strips these characters from both ends, and angle brackets and line breaks from anywhere.
+    if not value.isprintable() or set(value) & set("<>") or not value.strip(" .,:;\"\\'"):
+        raise argparse.ArgumentTypeError(f"{value!r} is not usable by git as a name or email address")
+    return value
+
+
+# ================================== CLAUDE ===================================
 # Parses the option which names the store.
 #
 # value: the text given by the user.
@@ -425,11 +439,17 @@ def parse_store(value: str) -> Store:
 # Throws SystemExit, with a message, for expected failures.
 # =============================================================================
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="lean-lsp-box", description="Sandboxed Lean projects for Claude Desktop")
+    parser = argparse.ArgumentParser(prog="lean-lsp-box", description="Sandboxed Lean projects for AI assistants")
     commands = parser.add_subparsers(dest="command", required=True)
 
     serving = commands.add_parser("serve", help="run the MCP server on stdin and stdout")
     serving.add_argument("--memory", default=podman.DEFAULT_MEMORY, help="memory limit of a sandbox (default: 12g)")
+    serving.add_argument(
+        "--git-name", type=identifier, default=podman.IDENTITY[0], help="author of commits (default: %(default)s)"
+    )
+    serving.add_argument(
+        "--git-email", type=identifier, default=podman.IDENTITY[1], help="their email address (default: %(default)s)"
+    )
 
     building = commands.add_parser("build-image", help="build a sandbox image")
     source = building.add_mutually_exclusive_group()
@@ -466,7 +486,7 @@ def main() -> None:
     actions = {"build-image": build_image, "fetch": fetch, "import": import_project, "export": export_project}
     try:
         if options.command == "serve":
-            asyncio.run(serve(options.store, options.memory))
+            asyncio.run(serve(options.store, options.memory, (options.git_name, options.git_email)))
         else:
             asyncio.run(completely(actions[options.command](options)))
     except (ProjectError, PodmanError, ArchiveError, OSError) as error:

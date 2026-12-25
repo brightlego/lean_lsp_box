@@ -547,7 +547,8 @@ def op_grep(
 #
 # name: the package's name.
 # module: the name of its root module.
-# identity: the name and email address to use for commits in this project.
+# identity: the name and email address for the first commit. They are not stored
+#     in the project, as the server supplies them whenever it opens one.
 # Throws ToolError if the directory is not empty or git fails, and OSError on
 # I/O failure.
 # =============================================================================
@@ -580,13 +581,12 @@ def op_create(name: str, module: str, identity: list[str]) -> dict:
         (PROJECT / file).write_text(content)
     for arguments in (
         ["init", "-b", "main", "--template="],
-        ["config", "user.name", identity[0]],
-        ["config", "user.email", identity[1]],
         ["add", "--all"],
         # CLAUDE:  With a first commit, there is something to compare with, and a history to export, from the start.
         ["commit", "-m", "Initial commit"],
     ):
-        result = subprocess.run(["git", *arguments], cwd=PROJECT, capture_output=True, text=True)
+        settings = ["-c", f"user.name={identity[0]}", "-c", f"user.email={identity[1]}"]
+        result = subprocess.run(["git", *settings, *arguments], cwd=PROJECT, capture_output=True, text=True)
         if result.returncode != 0:
             raise ToolError(f"git {arguments[0]} failed: {result.stderr.strip()}")
     return {"text": "\n".join(str(PROJECT / file) for file in files)}

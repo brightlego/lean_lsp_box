@@ -43,8 +43,7 @@ exec cat /tmp/bundle
 """
 # ================================== CLAUDE ===================================
 # Imports into the container, from the archive written by Bundle.send. The
-# arguments are the identity for commits, the current branch, the values of
-# SETTINGS, and what to fetch.
+# arguments are the current branch, the values of SETTINGS, and what to fetch.
 # =============================================================================
 UNBUNDLE_SCRIPT = """
 set -e
@@ -52,10 +51,8 @@ mkdir /tmp/in
 tar --extract --directory=/tmp/in --no-same-owner
 cd /project
 git init -q -b main --template=
-git config user.name "$1"
-git config user.email "$2"
-branch=$3
-shift 3
+branch=$1
+shift
 for name in core.fileMode core.symlinks core.autocrlf core.eol; do
     [ -z "$1" ] || git config "$name" "$1"
     shift
@@ -221,7 +218,7 @@ class Bundle:
     changed: set[bytes]
 
     # ================================ CLAUDE =================================
-    # The arguments for UNBUNDLE_SCRIPT, apart from the identity.
+    # The arguments for UNBUNDLE_SCRIPT.
     #
     # Never throws.
     # =========================================================================

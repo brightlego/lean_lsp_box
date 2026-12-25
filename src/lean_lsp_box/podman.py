@@ -34,8 +34,12 @@ LABEL_PACKAGES = "lean-lsp-box.packages"
 
 DEFAULT_STORE = "lean-lsp-box"
 DEFAULT_MEMORY = "12g"
-# CLAUDE:  Git refuses to commit without an identity. The user's own is private, and would misattribute the commits.
-IDENTITY = ("Claude", "noreply@anthropic.com")
+# ================================== CLAUDE ===================================
+# The default name and email address for commits, as git refuses to commit
+# without them. The user's own are private, and would misattribute the commits.
+# No address under .invalid can ever belong to anyone.
+# =============================================================================
+IDENTITY = ("AI assistant", "assistant@lean-lsp-box.invalid")
 ONE_OFF_TIMEOUT = 120
 # CLAUDE:  These send queries to online services, which containers cannot reach.
 ONLINE_TOOLS = ("lean_leansearch", "lean_leanfinder", "lean_hammer_premise")
@@ -202,9 +206,17 @@ def volume_arguments(volume: str, read_only: bool = False) -> list[str]:
 # image: the image chosen for the project.
 # requirements: the needs of the project.
 # memory: the memory limit.
+# identity: the name and email address for commits.
 # Never throws.
 # =============================================================================
-def server_arguments(name: str, volume: str, image: Image, requirements: Requirements, memory: str) -> list[str]:
+def server_arguments(
+    name: str,
+    volume: str,
+    image: Image,
+    requirements: Requirements,
+    memory: str,
+    identity: tuple[str, str] = IDENTITY,
+) -> list[str]:
     arguments = [*base_arguments(name, memory), *volume_arguments(volume)]
     if image.provides(requirements):
         # CLAUDE:  Lake insists on writing lock files here. rw=true sends writes to an overlay which is then discarded.
@@ -219,6 +231,15 @@ def server_arguments(name: str, volume: str, image: Image, requirements: Require
         f"--env=LEAN_MCP_DISABLED_TOOLS={','.join(ONLINE_TOOLS)}",
         f"--env=LEAN_LOOGLE_LOCAL={'true' if image.indexes(requirements) else 'false'}",
         "--env=LEAN_LOOGLE_LOCAL_ONLY=true",
+        # ============================== CLAUDE ===============================
+        # Git treats these as if given with -c. They thus apply to every
+        # project, whatever its own settings say, and are not stored in it.
+        # =====================================================================
+        "--env=GIT_CONFIG_COUNT=2",
+        "--env=GIT_CONFIG_KEY_0=user.name",
+        f"--env=GIT_CONFIG_VALUE_0={identity[0]}",
+        "--env=GIT_CONFIG_KEY_1=user.email",
+        f"--env=GIT_CONFIG_VALUE_1={identity[1]}",
         image.identifier,
         *LEAN_SERVER_COMMAND,
     ]

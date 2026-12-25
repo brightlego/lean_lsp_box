@@ -1,9 +1,10 @@
+import argparse
 import asyncio
 import os
 
 import pytest
 
-from lean_lsp_box import podman
+from lean_lsp_box import cli, podman
 from lean_lsp_box.podman import Image
 from lean_lsp_box.projects import ProjectError, Requirements
 
@@ -71,3 +72,9 @@ def test_timeout(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
     with pytest.raises(podman.PodmanError, match="longer than"):
         asyncio.run(podman.podman(["x"], timeout=0.2))
+
+
+@pytest.mark.parametrize("value", ["", " ", "...", "a <b>", "a\nb"])
+def test_unusable_identifiers(value):
+    with pytest.raises(argparse.ArgumentTypeError):
+        cli.identifier(value)

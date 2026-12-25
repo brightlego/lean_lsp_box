@@ -1,7 +1,7 @@
 [project]
 name = "lean-lsp-box"
 version = "0.1.0"
-description = "MCP server giving Claude Desktop sandboxed access to Lean projects through lean-lsp-mcp"
+description = "MCP server giving AI assistants sandboxed access to Lean projects through lean-lsp-mcp"
 requires-python = ">=3.12"
 dependencies = ["mcp>=2.2,<3"]
 

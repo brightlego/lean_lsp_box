@@ -1,5 +1,5 @@
 # ================================== CLAUDE ===================================
-# The MCP server with which Claude Desktop communicates. It runs on the host and
+# The MCP server with which the MCP client communicates. It runs on the host and
 # is trusted, so it never reads, let alone executes, anything from a project.
 #
 # Each open project has one container with two MCP servers: lean-lsp-mcp, and
@@ -169,12 +169,16 @@ class Session:
 # store: where the projects are.
 # memory: the memory limit for containers.
 # lean_tools: definitions of the lean_* tools, as saved by build-image.
+# identity: the name and email address for commits.
 # =============================================================================
 class Box:
-    def __init__(self, store: Store, memory: str, lean_tools: list[types.Tool]):
+    def __init__(
+        self, store: Store, memory: str, lean_tools: list[types.Tool], identity: tuple[str, str] = podman.IDENTITY
+    ):
         self.store = store
         self.memory = memory
         self.lean_tools = lean_tools
+        self.identity = identity
         self.session: Session | None = None
         # CLAUDE:  Clients may issue calls in parallel. Two simultaneous openings must not leave two containers.
         self.project_lock = asyncio.Lock()
@@ -226,7 +230,9 @@ class Box:
         await self.close()
         container = podman.container_name(name)
         session = Session(
-            name, container, podman.server_arguments(container, volume, image, requirements, self.memory)
+            name,
+            container,
+            podman.server_arguments(container, volume, image, requirements, self.memory, self.identity),
         )
         try:
             await session.start()
@@ -258,8 +264,9 @@ class Box:
             raise ProjectError(f"No suitable sandbox image exists. Ask the user to run: lean-lsp-box build-image{option}")
         # CLAUDE:  A cancelled attempt to create the same project may still be tidying up.
         await podman.settle()
+        request = {"name": name, "module": module, "identity": self.identity}
         created = await self.store.create_filled(
-            name, lambda volume: podman.run_helper(volume, images[0], "create", {"name": name, "module": module, "identity": podman.IDENTITY})
+            name, lambda volume: podman.run_helper(volume, images[0], "create", request)
         )
         return f"Created {name}, with these files:\n{created.get('text')}\n\n{await self.open(name)}"
 
@@ -351,10 +358,11 @@ def load_lean_tools() -> list[types.Tool]:
 #
 # store: where the projects are.
 # memory: the memory limit for containers.
+# identity: the name and email address for commits.
 # Throws ValueError if the saved tool definitions are corrupt.
 # =============================================================================
-async def serve(store: Store, memory: str) -> None:
-    box = Box(store, memory, load_lean_tools())
+async def serve(store: Store, memory: str, identity: tuple[str, str]) -> None:
+    box = Box(store, memory, load_lean_tools(), identity)
 
     # ================================ CLAUDE =================================
     # Answers an MCP request to list the tools.

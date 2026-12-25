@@ -95,7 +95,9 @@ sparse checkouts or files called `HEAD`; plain `import` still works for them. Yo
 and ignored files, including the global ones, are carried over.
 
 Projects which the assistant creates are git repositories from the start. Commits made in the sandbox are attributed to
-"Claude <noreply@anthropic.com>", whichever model you use, and not to you.
+"AI assistant <assistant@lean-lsp-box.invalid>", and not to you. To change this for all projects, add options to the end of
+`args` in your client's configuration, for example `"--git-name", "Claude", "--git-email", "noreply@anthropic.com"`.
+Anything you put there is visible to the assistant and to sandboxed code.
 
 Some things need the network, or run for long, and are therefore left to you. The assistant is told when they are needed, and should pass this on:
 

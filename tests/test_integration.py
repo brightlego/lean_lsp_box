@@ -50,17 +50,18 @@ def store():
 
 
 # ================================== CLAUDE ===================================
-# Starts the server as Claude Desktop would.
+# Starts the server as an MCP client would.
 #
 # store: the store to use.
+# options: further arguments for the server.
 # Yields a function which calls a tool and returns whether it failed, and its
 # text. The client is available as its attribute.
 # Throws whatever the client library does if the server fails.
 # =============================================================================
 @asynccontextmanager
-async def serving(store):
+async def serving(store, *options):
     parameters = StdioServerParameters(
-        command=PROGRAM[0], args=[*PROGRAM[1:], "serve", "--store", store], env=dict(os.environ)
+        command=PROGRAM[0], args=[*PROGRAM[1:], "serve", "--store", store, *options], env=dict(os.environ)
     )
     async with Client(parameters) as client:
 
@@ -390,9 +391,11 @@ def test_history(store, tmp_path):
     marker = tmp_path / "escaped"
 
     async def scenario():
-        async with serving(store) as call:
+        async with serving(store, "--git-name", "My Bot", "--git-email", "bot@example.com") as call:
             assert not (await call("create_project", name="itest-git", mathlib=False))[0]
+            # CLAUDE:  Earlier versions stored an identity in the project, which must not prevail over the options.
             script = (
+                "git config user.name Old && git config user.email old@example.com && "
                 "git switch -qc work && echo 'def x := 1' > ItestGit.lean && git commit -qam second && git tag v1 && "
                 f"git config core.fsmonitor 'touch {marker}' && echo 'def x := 2' > ItestGit.lean"
             )
@@ -406,6 +409,7 @@ def test_history(store, tmp_path):
     # CLAUDE:  Runs the user's git on the result.
     for arguments, expected in [
         (["log", "--format=%s"], "second\nInitial commit\n"),
+        (["log", "--format=%an %ae %cn %ce"], "My Bot bot@example.com My Bot bot@example.com\n" * 2),
         (["status", "--short", "--branch"], "## work\n M ItestGit.lean\n"),
         (["tag"], "v1\n"),
     ]:
@@ -470,7 +474,7 @@ def test_history_round_trip(store, tmp_path):
     git("checkout", "-q", "P.lean")
     git("fetch", "-q", str(out), "refs/heads/trunk")
     git("merge", "-q", "--ff-only", "FETCH_HEAD")
-    assert git("log", "--format=%an %s", "HEAD") == "Claude theirs\nUser mine\n"
+    assert git("log", "--format=%an %s", "HEAD") == "AI assistant theirs\nUser mine\n"
     assert (source / "P.lean").read_text() == "def p := 2\n"
     assert ".env" not in git("ls-files")
 
