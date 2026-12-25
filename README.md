@@ -1,20 +1,26 @@
 # lean-lsp-box
 
-An MCP server which lets Claude Desktop (and other LLMs) create, open and work on Lean 4 projects through
+An [MCP](https://modelcontextprotocol.io) server which lets an AI assistant create, open and work on Lean 4 projects through
 [lean-lsp-mcp](https://github.com/oOo0oOo/lean-lsp-mcp). Since that executes arbitrary code, every project runs in its
 own rootless Podman container, without network access or any directory of the host. Projects are kept in Podman volumes,
-and you copy them in and out with `import` and `export`. Mathlib, Loogle and its
-index are built into the image.
+and you copy them in and out with `import` and `export`. Mathlib, Loogle and its index are built into the image.
 
 ```
-Claude Desktop -> wsl.exe -> lean-lsp-box serve -+-> lean-lsp-mcp    lean_* tools
-                             (trusted, on host)  +-> box_server.py   Read, Write, Edit, Glob, Grep, Bash
-                                                     (both in the project's container)
+MCP client -> lean-lsp-box serve -+-> lean-lsp-mcp    lean_* tools
+              (trusted, on host)  +-> box_server.py   Read, Write, Edit, Glob, Grep, Bash
+                                      (both in the project's container)
 ```
+
+It should work with any MCP client which can start a local (stdio) server, but has only been used with Claude Desktop on
+Windows, running in WSL 2. Reports of how it fares elsewhere are welcome.
 
 ## Setup
 
-Requires Podman and uv.
+Requires Linux (or WSL 2 on Windows) with rootless Podman, [uv](https://docs.astral.sh/uv/) and git. Run all commands in a
+clone of this repository.
+
+It has not been tested where SELinux is enforced, as it is by default on Fedora and RHEL. Containers there may well be denied
+access to the server's own files, which are mounted from the clone.
 
 1. Build the images:
 
@@ -23,23 +29,43 @@ Requires Podman and uv.
    uv run lean-lsp-box build-image --no-mathlib   # optional, for projects without Mathlib
    ```
 
-2. In Claude Desktop, open Settings > Local MCP servers and click "Edit config". This leads to `claude_desktop_config.json`,
-   which recent versions on Windows keep in `%LOCALAPPDATA%\Claude-Data\claude_pzs8sxrjxfjjc\`. Add the `mcpServers` entry
-   below beside the settings already there, separated by a comma, rather than replacing the file:
+2. Add the server to your MCP client. Many clients accept this format, but see your client's documentation:
 
    ```json
-   {"mcpServers": {"lean": {"command": "wsl.exe", "args": ["-d", "FedoraLinux-44", "--exec", "/home/YOUR-NAME/.local/bin/uv", "run", "--directory", "/home/YOUR-NAME/code/lean_lsp_box", "lean-lsp-box", "serve"]}}}
+   {
+     "mcpServers": {
+       "lean": {
+         "command": "/path/to/uv",
+         "args": ["run", "--directory", "/path/to/lean_lsp_box", "lean-lsp-box", "serve"]
+       }
+     }
+   }
    ```
 
-3. Quit Claude Desktop completely, including from the system tray, and open it again. `lean` should now be listed under
-   Settings > Local MCP servers. If it failed to start, "View logs" there shows why; the logs are in
-   `%LOCALAPPDATA%\Claude\logs`.
+   Use absolute paths, as clients often do not search the same directories as your shell; `command -v uv` prints that of uv.
+   If the file already has other settings, add to them rather than replacing the file.
 
-The names and paths above are those of Claude Desktop 20.3155. Older versions have the button under Settings > Developer.
+3. Restart the client. It should now list a server called `lean`.
+
+### Windows clients
+
+If the client runs on Windows and this server in WSL, start it through `wsl.exe`. The paths are those inside WSL, and
+`wsl --list` prints the names of your distributions:
+
+```json
+"command": "wsl.exe",
+"args": ["-d", "DISTRIBUTION", "--exec", "/path/to/uv", "run", "--directory", "/path/to/lean_lsp_box", "lean-lsp-box", "serve"]
+```
+
+### Claude Desktop
+
+The configuration file is opened from Settings > Local MCP servers > "Edit config" (in older versions, Settings > Developer).
+Quit Claude Desktop completely afterwards, including from the system tray, and open it again. If the server does not start,
+"View logs" on the same page shows why.
 
 ## Use
 
-Claude can create projects, and open any which exist. One project is open at a time. To move projects in and out:
+The assistant can create projects, and open any which exist. One project is open at a time. To move projects in and out:
 
 ```bash
 uv run lean-lsp-box import ~/code/my-project                             # the current files
@@ -54,7 +80,7 @@ directory, and also leaves out links and anything called `HEAD`; see Security. T
 export beside it, compare, and copy over what you want.
 
 With `--history`, the copy is a new git repository, in which uncommitted changes remain uncommitted. If a project is both
-imported and exported with it, Claude's commits continue your own history, and can be fetched into the original:
+imported and exported with it, the assistant's commits continue your own history, and can be fetched into the original:
 
 ```bash
 uv run lean-lsp-box export my-project /tmp/my-project --history
@@ -68,10 +94,10 @@ git merge FETCH_HEAD
 sparse checkouts or files called `HEAD`; plain `import` still works for them. Your rules for line endings, file permissions
 and ignored files, including the global ones, are carried over.
 
-Projects which Claude creates are git repositories from the start. Commits made in the sandbox are attributed to
-"Claude <noreply@anthropic.com>", and not to you.
+Projects which the assistant creates are git repositories from the start. Commits made in the sandbox are attributed to
+"Claude <noreply@anthropic.com>", whichever model you use, and not to you.
 
-Some things need the network, or run for long, and are therefore left to you. Claude will tell you when they are needed:
+Some things need the network, or run for long, and are therefore left to you. The assistant is told when they are needed, and should pass this on:
 
 | Situation | Command |
 |---|---|
@@ -87,8 +113,8 @@ If a project's locked packages all match the image, the image's copies are used.
 of every package, including several gigabytes for Mathlib.
 
 Tools: `list_projects`, `create_project`, `open_project`, `close_project`; `Read`, `Write`, `Edit`, `Glob`, `Grep` and `Bash`,
-which behave like Claude Code's, except that `Bash` cannot run commands in the background; and the `lean_*` tools, except the three which depend on online services
-(`lean_leansearch`, `lean_leanfinder`, `lean_hammer_premise`).
+which are modelled on those of Claude Code, except that `Bash` cannot run commands in the background; and the `lean_*` tools,
+except the three which depend on online services (`lean_leansearch`, `lean_leanfinder`, `lean_hammer_premise`).
 
 ## Security
 
@@ -107,12 +133,12 @@ Be aware of what remains:
 
 - **An exported project is still untrusted code.** Opening it in an editor, or running `lake` on it outside the sandbox,
   executes it. Review it first, including the lakefile and any editor settings.
-- `import` copies everything else in the directory, so files such as `.env` become visible to Claude and to sandboxed code.
+- `import` copies everything else in the directory, so files such as `.env` become visible to the assistant and to sandboxed code.
   With `--history`, so does everything ever committed, including secrets which were deleted since.
-- Claude (through `Bash`) and sandboxed code can change or delete anything in the open project. There is no undo, other than
+- The assistant (through `Bash`) and sandboxed code can change or delete anything in the open project. There is no undo, other than
   through git commits made in the sandbox.
 - `fetch` runs the project's Lake configuration **with** network access, so it could send out the project's contents.
-- Containers share the kernel of WSL, so the isolation is weaker than that of a virtual machine.
+- Containers share the kernel of the host (or of WSL), so the isolation is weaker than that of a virtual machine.
 
 ## Development
 
