@@ -560,7 +560,13 @@ def op_create(name: str, module: str, identity: list[str]) -> dict:
     _, _, requirements = (TEMPLATE / "lakefile.toml").read_text().partition("\n")
     requirements = requirements.strip()
 
-    lakefile = f'name = "{name}"\ndefaultTargets = ["{module}"]\n\n[[lean_lib]]\nname = "{module}"\n'
+    # ================================ CLAUDE =================================
+    # Mathlib asks Lake to warn about every file which imports it without a
+    # `module` header. That matters little outside large libraries, and the
+    # warning would distract from real ones, so new projects opt out.
+    # =========================================================================
+    option = "allowNonModules = true\n" if requirements else ""
+    lakefile = f'name = "{name}"\ndefaultTargets = ["{module}"]\n{option}\n[[lean_lib]]\nname = "{module}"\n'
     if requirements:
         lakefile += f"\n{requirements}\n"
     files = {

@@ -206,6 +206,7 @@ def test_create(project, tmp_path, monkeypatch):
     assert subprocess.run(["git", "status", "--short"], cwd=project, capture_output=True).stdout == b""
     assert json.loads((project / "lake-manifest.json").read_text())["name"] == "«my-proof»"
     assert '[[require]]\nname = "mathlib"' in (project / "lakefile.toml").read_text()
+    assert "\nallowNonModules = true\n\n[[lean_lib]]" in (project / "lakefile.toml").read_text()
     assert (project / "MyProof.lean").read_text() == "import Mathlib\n"
     with pytest.raises(ToolError):
         box.op_create("my-proof", "MyProof", ["C", "c@example.com"])

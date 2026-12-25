@@ -149,6 +149,7 @@ def test_proof(store):
 
             failed, text = await call("lean_build")
             assert not failed and "error:" not in text
+            assert "Built ItestProof" in text and "module system" not in text
 
     asyncio.run(scenario())
 
